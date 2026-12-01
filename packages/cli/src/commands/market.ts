@@ -9,7 +9,7 @@ import {
   type ProtocolTvlSnapshot,
   type WalletAddress,
 } from "@open-scouter/core";
-import { makeMarketResearchHandle } from "@open-scouter/solana";
+import { LiveSolanaRpcClient, makeMarketResearchHandle } from "@open-scouter/solana";
 import { Effect } from "effect";
 import { defineCommand } from "../runner.ts";
 
@@ -89,6 +89,7 @@ export interface CliMarketHandleOptions {
   readonly offline?: boolean;
   readonly fetchFn?: typeof fetch;
   readonly birdeyeApiKey?: string;
+  readonly solanaRpcUrl?: string;
   readonly nowIso?: () => string;
 }
 
@@ -169,6 +170,11 @@ export function createCliMarketResearchHandle(options: CliMarketHandleOptions = 
     return makeMarketResearchHandle({
       fetchImpl: options.fetchFn,
       birdeyeApiKey: options.birdeyeApiKey,
+      rpc: new LiveSolanaRpcClient({
+        rpcUrl: options.solanaRpcUrl,
+        fetchImpl: options.fetchFn,
+        allowMainnetSend: false,
+      }),
     });
   }
 
@@ -238,6 +244,7 @@ export interface MarketQueryDeps {
   readonly marketPort?: MarketResearchHandle;
   readonly fetchFn?: typeof fetch;
   readonly birdeyeApiKey?: string;
+  readonly solanaRpcUrl?: string;
 }
 
 export interface MarketQueryReport {
@@ -259,6 +266,7 @@ export async function runMarketQuery(
       offline: options.offline ?? false,
       fetchFn: deps.fetchFn,
       birdeyeApiKey: deps.birdeyeApiKey,
+      solanaRpcUrl: deps.solanaRpcUrl,
     });
   let token: MarketTokenSnapshot | undefined;
   let protocol: ProtocolTvlSnapshot | undefined;
@@ -314,7 +322,10 @@ export const marketCommand = defineCommand({
         mode,
         offline: flags.offline,
       },
-      { birdeyeApiKey: ctx.env.BIRDEYE_API_KEY },
+      {
+        birdeyeApiKey: ctx.env.BIRDEYE_API_KEY,
+        solanaRpcUrl: ctx.env.OPEN_SCOUTER_SOLANA_RPC_URL,
+      },
     );
     const lines: string[] = [];
     if (report.token) {

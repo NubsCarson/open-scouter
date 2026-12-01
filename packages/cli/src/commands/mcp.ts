@@ -283,6 +283,7 @@ async function executeMcpTool(
     marketPort: runtime.marketPort ?? runtime.marketDeps?.marketPort,
     fetchFn: runtime.fetchFn ?? runtime.marketDeps?.fetchFn,
     birdeyeApiKey: runtime.marketDeps?.birdeyeApiKey ?? runtime.env.BIRDEYE_API_KEY,
+    solanaRpcUrl: runtime.marketDeps?.solanaRpcUrl ?? runtime.env.OPEN_SCOUTER_SOLANA_RPC_URL,
   };
 
   if (toolName === "open_scouter_quote") {

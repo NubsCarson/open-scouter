@@ -4,15 +4,23 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import {
+  ATA_PROGRAM,
+  COMPUTE_BUDGET_PROGRAM,
   GOVERNED_SOLANA_SIGNING_GRANT_BRAND,
+  JUPITER_PROGRAM,
+  MEMO_PROGRAM,
   MarketResearchPort,
+  SYSTEM_PROGRAM,
   SolanaChainPort,
+  TOKEN_2022_PROGRAM,
+  TOKEN_PROGRAM,
   USDC_MINT,
   WRAPPED_SOL_MINT,
   parseWalletAddress,
   type WalletAddress,
 } from "@open-scouter/core";
 import {
+  address,
   getAddressDecoder,
   getCompiledTransactionMessageEncoder,
   getTransactionEncoder,
@@ -22,27 +30,39 @@ import { Effect } from "effect";
 import { describe, expect, it } from "vitest";
 import {
   BONK_MINT,
+  DEFAULT_MAX_SWAP_FEE_LAMPORTS,
+  GENERAL_OUTER_PROGRAM_ALLOWLIST,
   JUP_MINT,
+  JUPITER_ROUTE_DISCRIMINATORS,
   LiveJupiterClient,
   LiveSolanaRpcClient,
   LocalChain,
+  classifyGeneralJupiterRoute,
   computeMinimumOutputCeil,
   decodeBase64Strict,
   decodeCanonicalMessage,
   decodeExactInput,
+  decodeSplTokenAccountState,
+  encodeSplTokenAccountData,
+  inspectGeneralSwapMessage,
   isMainnetSendEnabled,
   makeMarketResearchHandle,
   marketResearchLive,
+  mintGeneralGovernedSolanaSigningGrant,
   mintGovernedSolanaSigningGrant,
   normalizedSolanaMessageDigest,
   parseNlSwapIntent,
   resolveDefaultFixturesDir,
   solanaChainScopedLive,
   verifyBuildQuote,
+  verifyGeneralBuildQuote,
+  verifyGeneralSwapSimulationDeltas,
   verifyProgramProvenance,
   verifyQualifiedRouteBytes,
   verifyWhirlpools,
+  type CompiledMessageWithLifetime,
   type FixtureBuild,
+  type SimulationAccountState,
   type SnapshotAccountEntry,
 } from "../src/index.vibe";
 
@@ -728,5 +748,490 @@ describe('Solana route verification and LiteSVM offline chain (spec/solana/index
     expect(birdeyeCalls).toBe(1);
     expect(livePortfolio.mode).toBe("live-rpc");
     expect(livePortfolio.totalValueUsd).toBeCloseTo(2 * 186.25 + 50, 2);
+  });
+
+  it('verifies general-jupiter-sim multi-AMM shared_accounts_route_v2 swaps for arbitrary SPL/Token-2022 mints and rejects adversarial drains, under-minOut, rogue programs, excessive fees, and non-owner signers (spec/solana/index.md, "Natural-language swap intent qualification")', async () => {
+    const owner = generateEd25519Wallet().wallet;
+    const otherSigner = generateEd25519Wallet().wallet;
+    const rogueProgram = generateEd25519Wallet().wallet;
+    const customToken2022Mint = generateEd25519Wallet().wallet;
+    const bonkAta = generateEd25519Wallet().wallet;
+    const usdcAta = generateEd25519Wallet().wallet;
+    const jupAta = generateEd25519Wallet().wallet;
+    const wsolAta = generateEd25519Wallet().wallet;
+    const token2022Ata = generateEd25519Wallet().wallet;
+
+    const sharedAccountsRouteV2Data = new Uint8Array(24);
+    sharedAccountsRouteV2Data.set(JUPITER_ROUTE_DISCRIMINATORS.shared_accounts_route_v2, 0);
+    sharedAccountsRouteV2Data[8] = 1;
+    expect(classifyGeneralJupiterRoute(sharedAccountsRouteV2Data)).toBe("shared_accounts_route_v2");
+    expect(GENERAL_OUTER_PROGRAM_ALLOWLIST.has(JUPITER_PROGRAM)).toBe(true);
+    expect(GENERAL_OUTER_PROGRAM_ALLOWLIST.has(TOKEN_2022_PROGRAM)).toBe(true);
+    expect(GENERAL_OUTER_PROGRAM_ALLOWLIST.has(rogueProgram)).toBe(false);
+
+    function buildGeneralV0Message(params: {
+      readonly signer: WalletAddress;
+      readonly programs: readonly string[];
+      readonly jupiterData?: Uint8Array;
+      readonly extraSigner?: WalletAddress;
+      readonly numReadonlySigners?: number;
+      readonly blockhash?: string;
+    }): Uint8Array {
+      const staticAccounts: string[] = [params.signer];
+      if (params.extraSigner) {
+        staticAccounts.push(params.extraSigner);
+      }
+      const indexOf = (addr: string): number => {
+        const existing = staticAccounts.indexOf(addr);
+        if (existing !== -1) return existing;
+        staticAccounts.push(addr);
+        return staticAccounts.length - 1;
+      };
+      const instructions = params.programs.map((prog) => {
+        const programAddressIndex = indexOf(prog);
+        const data =
+          prog === JUPITER_PROGRAM
+            ? (params.jupiterData ?? sharedAccountsRouteV2Data)
+            : new Uint8Array([2, 0, 0, 0, 1]);
+        return {
+          programAddressIndex,
+          accountIndices: [0],
+          data,
+        };
+      });
+      const compiled: CompiledMessageWithLifetime = {
+        version: 0,
+        header: {
+          numSignerAccounts: params.extraSigner ? 2 : 1,
+          numReadonlySignerAccounts: params.numReadonlySigners ?? 0,
+          numReadonlyNonSignerAccounts: staticAccounts.length - (params.extraSigner ? 2 : 1),
+        },
+        staticAccounts: staticAccounts.map((key) => address(key)),
+        lifetimeToken: params.blockhash ?? "BH11111111111111111111111111111111111111111",
+        instructions,
+      };
+      return new Uint8Array(getCompiledTransactionMessageEncoder().encode(compiled));
+    }
+
+    const validMsg = buildGeneralV0Message({
+      signer: owner,
+      programs: [
+        COMPUTE_BUDGET_PROGRAM,
+        ATA_PROGRAM,
+        SYSTEM_PROGRAM,
+        TOKEN_PROGRAM,
+        JUPITER_PROGRAM,
+        MEMO_PROGRAM,
+      ],
+    });
+    const inspected = inspectGeneralSwapMessage({
+      messageBytes: validMsg,
+      expectedOwner: owner,
+    });
+    expect(inspected.signer).toBe(owner);
+    expect(inspected.routeKinds).toEqual(["shared_accounts_route_v2"]);
+    expect(inspected.outerProgramIds).toContain(JUPITER_PROGRAM);
+
+    const quotedBonk = 50_000_000_000n;
+    const minBonk = BigInt(computeMinimumOutputCeil(Number(quotedBonk), 50));
+    expect(minBonk).toBe(49_750_000_000n);
+    const ataRent = 2_039_280n;
+    const txFee = 25_000n;
+
+    const preSolToBonk: SimulationAccountState[] = [
+      { pubkey: owner, lamports: 5_000_000_000n, owner: SYSTEM_PROGRAM },
+      {
+        pubkey: wsolAta,
+        lamports: ataRent,
+        owner: TOKEN_PROGRAM,
+        data: encodeSplTokenAccountData(WRAPPED_SOL_MINT, owner, 0n),
+      },
+      {
+        pubkey: usdcAta,
+        lamports: ataRent,
+        owner: TOKEN_PROGRAM,
+        data: encodeSplTokenAccountData(USDC_MINT, owner, 250_000_000n),
+      },
+      {
+        pubkey: jupAta,
+        lamports: ataRent,
+        owner: TOKEN_PROGRAM,
+        data: encodeSplTokenAccountData(JUP_MINT, owner, 100_000_000n),
+      },
+    ];
+    const postSolToBonk: SimulationAccountState[] = [
+      {
+        pubkey: owner,
+        lamports: 5_000_000_000n - 100_000_000n - txFee - ataRent + ataRent,
+        owner: SYSTEM_PROGRAM,
+      },
+      {
+        pubkey: bonkAta,
+        lamports: ataRent,
+        owner: TOKEN_PROGRAM,
+        data: encodeSplTokenAccountData(BONK_MINT, owner, minBonk),
+      },
+      {
+        pubkey: usdcAta,
+        lamports: ataRent,
+        owner: TOKEN_PROGRAM,
+        data: encodeSplTokenAccountData(USDC_MINT, owner, 250_000_000n),
+      },
+      {
+        pubkey: jupAta,
+        lamports: ataRent,
+        owner: TOKEN_PROGRAM,
+        data: encodeSplTokenAccountData(JUP_MINT, owner, 100_000_000n),
+      },
+    ];
+    expect(decodeSplTokenAccountState(postSolToBonk[1].data as Uint8Array).amount).toBe(minBonk);
+
+    const solToBonkProof = verifyGeneralSwapSimulationDeltas(preSolToBonk, postSolToBonk, {
+      owner,
+      inputMint: WRAPPED_SOL_MINT,
+      outputMint: BONK_MINT,
+      maxInputAmountAtomic: 100_000_000n,
+      quotedOutputAtomic: quotedBonk,
+      slippageBps: 50,
+      feeLamports: txFee,
+    });
+    expect(solToBonkProof.verificationTier).toBe("general-jupiter-sim");
+    expect(solToBonkProof.inputSpentAtomic).toBe(100_000_000n);
+    expect(solToBonkProof.outputReceivedAtomic).toBe(minBonk);
+    expect(solToBonkProof.minimumOutputAtomic).toBe(minBonk);
+    expect(solToBonkProof.effectiveFeeLamports).toBe(txFee);
+    expect(solToBonkProof.rentLockedDeltaLamports).toBe(0n);
+
+    const generalGrant = mintGeneralGovernedSolanaSigningGrant({
+      messageBytes: validMsg,
+      preAccounts: preSolToBonk,
+      postAccounts: postSolToBonk,
+      expected: {
+        owner,
+        inputMint: WRAPPED_SOL_MINT,
+        outputMint: BONK_MINT,
+        maxInputAmountAtomic: 100_000_000n,
+        quotedOutputAtomic: quotedBonk,
+        slippageBps: 50,
+        feeLamports: txFee,
+      },
+    });
+    expect(generalGrant[GOVERNED_SOLANA_SIGNING_GRANT_BRAND]).toBe(true);
+    expect(generalGrant.broadcast).toBe(false);
+    expect(generalGrant.verificationTier).toBe("general-jupiter-sim");
+    expect(generalGrant.signer).toBe(owner);
+    expect(generalGrant.decodedInputMint).toBe(WRAPPED_SOL_MINT);
+    expect(generalGrant.decodedOutputMint).toBe(BONK_MINT);
+    expect(generalGrant.decodedInputAmount).toBe("100000000");
+    expect(generalGrant.decodedMinimumOutput).toBe(minBonk.toString());
+    expect(generalGrant.decodedSlippageBps).toBe(50);
+
+    const refreshedValidMsg = buildGeneralV0Message({
+      signer: owner,
+      programs: [
+        COMPUTE_BUDGET_PROGRAM,
+        ATA_PROGRAM,
+        SYSTEM_PROGRAM,
+        TOKEN_PROGRAM,
+        JUPITER_PROGRAM,
+        MEMO_PROGRAM,
+      ],
+      blockhash: "BH22222222222222222222222222222222222222222",
+    });
+    const refreshedGrant = mintGeneralGovernedSolanaSigningGrant({
+      messageBytes: refreshedValidMsg,
+      preAccounts: preSolToBonk,
+      postAccounts: postSolToBonk,
+      expected: {
+        owner,
+        inputMint: WRAPPED_SOL_MINT,
+        outputMint: BONK_MINT,
+        maxInputAmountAtomic: 100_000_000n,
+        quotedOutputAtomic: quotedBonk,
+        slippageBps: 50,
+        feeLamports: txFee,
+      },
+    });
+    expect(refreshedGrant.messageDigest).toBe(generalGrant.messageDigest);
+    expect(refreshedGrant.executionPayloadDigest).not.toBe(generalGrant.executionPayloadDigest);
+
+    const token2022Msg = buildGeneralV0Message({
+      signer: owner,
+      programs: [COMPUTE_BUDGET_PROGRAM, TOKEN_2022_PROGRAM, JUPITER_PROGRAM],
+    });
+    const preSplToToken2022: SimulationAccountState[] = [
+      { pubkey: owner, lamports: 1_000_000_000n, owner: SYSTEM_PROGRAM },
+      {
+        pubkey: usdcAta,
+        lamports: ataRent,
+        owner: TOKEN_PROGRAM,
+        data: encodeSplTokenAccountData(USDC_MINT, owner, 50_000_000n),
+      },
+      {
+        pubkey: token2022Ata,
+        lamports: ataRent,
+        owner: TOKEN_2022_PROGRAM,
+        data: encodeSplTokenAccountData(customToken2022Mint, owner, 0n, 170),
+      },
+    ];
+    const postSplToToken2022: SimulationAccountState[] = [
+      { pubkey: owner, lamports: 1_000_000_000n - 15_000n, owner: SYSTEM_PROGRAM },
+      {
+        pubkey: usdcAta,
+        lamports: ataRent,
+        owner: TOKEN_PROGRAM,
+        data: encodeSplTokenAccountData(USDC_MINT, owner, 40_000_000n),
+      },
+      {
+        pubkey: token2022Ata,
+        lamports: ataRent,
+        owner: TOKEN_2022_PROGRAM,
+        data: encodeSplTokenAccountData(customToken2022Mint, owner, 9_950_000n, 170),
+      },
+    ];
+    const token2022Grant = mintGeneralGovernedSolanaSigningGrant({
+      messageBytes: token2022Msg,
+      preAccounts: preSplToToken2022,
+      postAccounts: postSplToToken2022,
+      expected: {
+        owner,
+        inputMint: USDC_MINT,
+        outputMint: customToken2022Mint,
+        maxInputAmountAtomic: 10_000_000n,
+        quotedOutputAtomic: 10_000_000n,
+        slippageBps: 50,
+      },
+    });
+    expect(token2022Grant.verificationTier).toBe("general-jupiter-sim");
+    expect(token2022Grant.decodedOutputMint).toBe(customToken2022Mint);
+    expect(token2022Grant.decodedMinimumOutput).toBe("9950000");
+
+    const drainedThirdTokenPost: SimulationAccountState[] = postSolToBonk.map((acct) =>
+      acct.pubkey === usdcAta
+        ? { ...acct, data: encodeSplTokenAccountData(USDC_MINT, owner, 249_999_999n) }
+        : acct,
+    );
+    expect(() =>
+      verifyGeneralSwapSimulationDeltas(preSolToBonk, drainedThirdTokenPost, {
+        owner,
+        inputMint: WRAPPED_SOL_MINT,
+        outputMint: BONK_MINT,
+        maxInputAmountAtomic: 100_000_000n,
+        quotedOutputAtomic: quotedBonk,
+        slippageBps: 50,
+        feeLamports: txFee,
+      }),
+    ).toThrow(/unrelated owner token account/i);
+
+    const hijackedThirdTokenOwnerPost: SimulationAccountState[] = postSolToBonk.map((acct) =>
+      acct.pubkey === jupAta
+        ? { ...acct, data: encodeSplTokenAccountData(JUP_MINT, otherSigner, 100_000_000n) }
+        : acct,
+    );
+    expect(() =>
+      verifyGeneralSwapSimulationDeltas(preSolToBonk, hijackedThirdTokenOwnerPost, {
+        owner,
+        inputMint: WRAPPED_SOL_MINT,
+        outputMint: BONK_MINT,
+        maxInputAmountAtomic: 100_000_000n,
+        quotedOutputAtomic: quotedBonk,
+        slippageBps: 50,
+        feeLamports: txFee,
+      }),
+    ).toThrow(/ownership was mutated/i);
+
+    const oneAtomBelowMinPost: SimulationAccountState[] = postSolToBonk.map((acct) =>
+      acct.pubkey === bonkAta
+        ? { ...acct, data: encodeSplTokenAccountData(BONK_MINT, owner, minBonk - 1n) }
+        : acct,
+    );
+    expect(() =>
+      verifyGeneralSwapSimulationDeltas(preSolToBonk, oneAtomBelowMinPost, {
+        owner,
+        inputMint: WRAPPED_SOL_MINT,
+        outputMint: BONK_MINT,
+        maxInputAmountAtomic: 100_000_000n,
+        quotedOutputAtomic: quotedBonk,
+        slippageBps: 50,
+        feeLamports: txFee,
+      }),
+    ).toThrow(/below ceiling minimum/i);
+
+    const excessiveFeePost: SimulationAccountState[] = postSolToBonk.map((acct) =>
+      acct.pubkey === owner
+        ? {
+            ...acct,
+            lamports: 5_000_000_000n - 100_000_000n - (DEFAULT_MAX_SWAP_FEE_LAMPORTS + 1n),
+          }
+        : acct,
+    );
+    expect(() =>
+      verifyGeneralSwapSimulationDeltas(preSolToBonk, excessiveFeePost, {
+        owner,
+        inputMint: WRAPPED_SOL_MINT,
+        outputMint: BONK_MINT,
+        maxInputAmountAtomic: 100_000_000n,
+        quotedOutputAtomic: quotedBonk,
+        slippageBps: 50,
+      }),
+    ).toThrow(/exceeds input plus max fee/i);
+
+    const excessiveSplFeePost: SimulationAccountState[] = postSplToToken2022.map((acct) =>
+      acct.pubkey === owner
+        ? { ...acct, lamports: 1_000_000_000n - (DEFAULT_MAX_SWAP_FEE_LAMPORTS + 1n) }
+        : acct,
+    );
+    expect(() =>
+      verifyGeneralSwapSimulationDeltas(preSplToToken2022, excessiveSplFeePost, {
+        owner,
+        inputMint: USDC_MINT,
+        outputMint: customToken2022Mint,
+        maxInputAmountAtomic: 10_000_000n,
+        quotedOutputAtomic: 10_000_000n,
+        slippageBps: 50,
+      }),
+    ).toThrow(/exceeds maximum allowed fee/i);
+
+    const rogueProgramMsg = buildGeneralV0Message({
+      signer: owner,
+      programs: [COMPUTE_BUDGET_PROGRAM, JUPITER_PROGRAM, rogueProgram],
+    });
+    expect(() =>
+      inspectGeneralSwapMessage({ messageBytes: rogueProgramMsg, expectedOwner: owner }),
+    ).toThrow(/outer program allowlist/i);
+
+    const nonOwnerMsg = buildGeneralV0Message({
+      signer: otherSigner,
+      programs: [COMPUTE_BUDGET_PROGRAM, JUPITER_PROGRAM],
+    });
+    expect(() =>
+      inspectGeneralSwapMessage({ messageBytes: nonOwnerMsg, expectedOwner: owner }),
+    ).toThrow(/does not match owner Steward wallet/i);
+
+    const multiSignerMsg = buildGeneralV0Message({
+      signer: owner,
+      extraSigner: otherSigner,
+      programs: [COMPUTE_BUDGET_PROGRAM, JUPITER_PROGRAM],
+    });
+    expect(() =>
+      inspectGeneralSwapMessage({ messageBytes: multiSignerMsg, expectedOwner: owner }),
+    ).toThrow(/sole writable signer/i);
+
+    const badJupDiscMsg = buildGeneralV0Message({
+      signer: owner,
+      programs: [COMPUTE_BUDGET_PROGRAM, JUPITER_PROGRAM],
+      jupiterData: new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8]),
+    });
+    expect(() =>
+      inspectGeneralSwapMessage({ messageBytes: badJupDiscMsg, expectedOwner: owner }),
+    ).toThrow(/Unrecognized Jupiter instruction discriminator/i);
+
+    let lastQuoteUrl = "";
+    const generalJupFetch = (input: string | URL): Promise<Response> => {
+      const url = String(input);
+      if (url.includes("/swap/v2/quote")) {
+        lastQuoteUrl = url;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              inputMint: WRAPPED_SOL_MINT,
+              outputMint: BONK_MINT,
+              inAmount: "100000000",
+              outAmount: "50000000000",
+              otherAmountThreshold: "49750000000",
+              slippageBps: 50,
+              swapMode: "ExactIn",
+              routePlan: [
+                { swapInfo: { label: "Raydium CLMM" } },
+                { swapInfo: { label: "Meteora DLMM" } },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.includes("/swap/v2/build")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              taker: owner,
+              inputMint: WRAPPED_SOL_MINT,
+              outputMint: BONK_MINT,
+              inAmount: "100000000",
+              outAmount: "50000000000",
+              otherAmountThreshold: "49750000000",
+              swapMode: "ExactIn",
+              slippageBps: 50,
+              routePlan: [
+                {
+                  bps: 6000,
+                  swapInfo: {
+                    ammKey: otherSigner,
+                    label: "Raydium CLMM",
+                    inputMint: WRAPPED_SOL_MINT,
+                    outputMint: BONK_MINT,
+                    inAmount: "60000000",
+                    outAmount: "30000000000",
+                  },
+                },
+                {
+                  bps: 4000,
+                  swapInfo: {
+                    ammKey: rogueProgram,
+                    label: "PumpSwap",
+                    inputMint: WRAPPED_SOL_MINT,
+                    outputMint: BONK_MINT,
+                    inAmount: "40000000",
+                    outAmount: "20000000000",
+                  },
+                },
+              ],
+              swapInstruction: {
+                programId: JUPITER_PROGRAM,
+                accounts: [{ pubkey: owner, isSigner: true, isWritable: true }],
+                data: Buffer.from(sharedAccountsRouteV2Data).toString("base64"),
+              },
+              addressesByLookupTableAddress: {},
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(new Response("not found", { status: 404 }));
+    };
+
+    const generalClient = new LiveJupiterClient({ fetchImpl: generalJupFetch });
+    const bonkQuote = await generalClient.getQuote({
+      inputMint: WRAPPED_SOL_MINT,
+      outputMint: BONK_MINT,
+      amountAtomic: "100000000",
+      slippageBps: 50,
+    });
+    expect(lastQuoteUrl).not.toContain("dexes=Whirlpool");
+    expect(bonkQuote.verificationTier).toBe("general-jupiter-sim");
+    expect(bonkQuote.venue).toBe("jupiter-v2-general");
+    expect(bonkQuote.routeLabels).toEqual(["Raydium CLMM", "Meteora DLMM"]);
+    expect(bonkQuote.minimumOutputAtomic).toBe("49750000000");
+    expect(bonkQuote.mainnetSendEnabled).toBe(false);
+
+    const generalBuild = await generalClient.getGeneralBuild({
+      inputMint: WRAPPED_SOL_MINT,
+      outputMint: BONK_MINT,
+      amountAtomic: "100000000",
+      slippageBps: 50,
+      taker: owner,
+    });
+    expect(generalBuild.verificationTier).toBe("general-jupiter-sim");
+    expect(generalBuild.decoded.routeKind).toBe("shared_accounts_route_v2");
+    expect(generalBuild.decoded.routeLabels).toEqual(["Raydium CLMM", "PumpSwap"]);
+    expect(generalBuild.preview.mainnetSendEnabled).toBe(false);
+
+    const badThresholdBuild: FixtureBuild = {
+      ...generalBuild.build,
+      otherAmountThreshold: (minBonk - 1n).toString(),
+    };
+    expect(() =>
+      verifyGeneralBuildQuote(badThresholdBuild, WRAPPED_SOL_MINT, BONK_MINT, 100_000_000n, 50),
+    ).toThrow(/understates ceiling minimum/i);
   });
 });

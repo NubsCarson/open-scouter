@@ -6,6 +6,7 @@ import {
   WRAPPED_SOL_MINT,
   type LiveQuotePreviewDto,
   type NlSwapParseResult,
+  type SwapVerificationTier,
 } from "@open-scouter/core";
 import { LiveJupiterClient, parseNlSwapIntent, type FetchLike } from "@open-scouter/solana";
 import { defineCommand } from "../runner.ts";
@@ -51,6 +52,7 @@ function computeFixtureQuotePreview(
     minimumOutputAtomic: minOut.toString(),
     slippageBps: intent.slippageBps,
     venue: "jupiter-orca-whirlpool",
+    verificationTier: "strict-whirlpool-route-v2",
     mainnetSendEnabled: false,
     fetchedAt: nowIso(),
   };
@@ -70,6 +72,7 @@ export interface QuoteCommandDeps {
 export interface CliNlQuoteReport {
   readonly text: string;
   readonly mode: "offline-fixture" | "live-quote";
+  readonly verificationTier: SwapVerificationTier;
   readonly parse: NlSwapParseResult;
   readonly quotePreview: LiveQuotePreviewDto | null;
   readonly stewardApprovalRequired: true;
@@ -85,6 +88,8 @@ export async function runNlQuote(
   deps: QuoteCommandDeps = {},
 ): Promise<CliNlQuoteReport> {
   const mode = options.mode ?? "offline-fixture";
+  const verificationTier: SwapVerificationTier =
+    mode === "live-quote" ? "general-jupiter-sim" : "strict-whirlpool-route-v2";
   const nowIso = deps.nowIso ?? (() => new Date().toISOString());
   const parse = (deps.parseIntent ?? parseCliNlSwapIntent)(options.text);
   let quotePreview: LiveQuotePreviewDto | null = null;
@@ -104,7 +109,8 @@ export async function runNlQuote(
         outputMint: parse.intent.outputMint,
         amountAtomic: parse.intent.inputAmountAtomic,
         slippageBps: parse.intent.slippageBps,
-        onlyOrcaWhirlpool: true,
+        onlyOrcaWhirlpool: false,
+        verificationTier: "general-jupiter-sim",
       });
     } else {
       quotePreview = computeFixtureQuotePreview(options.rootDir, parse.intent, nowIso);
@@ -113,6 +119,7 @@ export async function runNlQuote(
   return {
     text: options.text,
     mode,
+    verificationTier,
     parse,
     quotePreview,
     stewardApprovalRequired: true,
@@ -163,8 +170,8 @@ export const quoteCommand = defineCommand({
       };
     }
     const summary = report.quotePreview
-      ? `Quote ready (${report.mode}): ${report.parse.intent.inputDisplay} -> quoted ${report.quotePreview.quotedOutputAtomic}, min ${report.quotePreview.minimumOutputAtomic} (${report.parse.intent.slippageBps} bps, mainnetSendEnabled=false).`
-      : `Intent qualified (${report.mode}): ${report.parse.intent.inputDisplay} (${report.parse.intent.slippageBps} bps, Steward approval required).`;
+      ? `Quote ready (${report.mode}, ${report.verificationTier}): ${report.parse.intent.inputDisplay} -> quoted ${report.quotePreview.quotedOutputAtomic}, min ${report.quotePreview.minimumOutputAtomic} (${report.parse.intent.slippageBps} bps, mainnetSendEnabled=false).`
+      : `Intent qualified (${report.mode}, ${report.verificationTier}): ${report.parse.intent.inputDisplay} (${report.parse.intent.slippageBps} bps, Steward approval required).`;
     return { ok: true, data: report, lines: [summary] };
   },
 });

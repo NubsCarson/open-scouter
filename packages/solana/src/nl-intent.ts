@@ -323,6 +323,10 @@ export function parseNlSwapIntent(
     };
   }
 
+  const isStrictSolUsdcPair =
+    (fromToken.mint === WRAPPED_SOL_MINT && toToken.mint === USDC_MINT) ||
+    (fromToken.mint === USDC_MINT && toToken.mint === WRAPPED_SOL_MINT);
+
   const intent: NlSwapIntent = {
     direction: deriveDirection(fromToken.mint, toToken.mint),
     inputMint: fromToken.mint,
@@ -330,7 +334,7 @@ export function parseNlSwapIntent(
     inputAmountAtomic: atomic.toString(),
     inputDisplay: `${formatAtomicAmount(atomic, fromToken.decimals)} ${fromToken.symbol}`,
     slippageBps,
-    venue: "jupiter-orca-whirlpool",
+    venue: isStrictSolUsdcPair ? "jupiter-orca-whirlpool" : "jupiter-v2-general",
   };
   return { status: "ready", intent };
 }

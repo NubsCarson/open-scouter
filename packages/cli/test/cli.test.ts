@@ -578,10 +578,46 @@ process.on("SIGTERM", () => process.exit(0));
     expect(readyRes.code).toBe(0);
     const readyData = readyRes.json.data as CliNlQuoteReport;
     expect(readyData.parse.status).toBe("ready");
+    expect(readyData.verificationTier).toBe("strict-whirlpool-route-v2");
     expect(readyData.mainnetSendEnabled).toBe(false);
     expect(readyData.stewardApprovalRequired).toBe(true);
+    expect(readyData.quotePreview?.verificationTier).toBe("strict-whirlpool-route-v2");
     expect(readyData.quotePreview?.quotedOutputAtomic).toBe("9014047");
     expect(readyData.quotePreview?.minimumOutputAtomic).toBe("8968977");
+
+    let liveQuoteRequestedUrl = "";
+    const liveBonkQuote = await runNlQuote(
+      { rootDir: repoRoot, text: "swap 0.1 SOL to BONK max 50 bps", mode: "live-quote" },
+      {
+        fetchFn: (input) => {
+          liveQuoteRequestedUrl = String(input);
+          const url = new URL(liveQuoteRequestedUrl);
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                inputMint: url.searchParams.get("inputMint"),
+                outputMint: url.searchParams.get("outputMint"),
+                inAmount: url.searchParams.get("amount"),
+                outAmount: "50000000000",
+                otherAmountThreshold: "49750000000",
+                slippageBps: 50,
+                swapMode: "ExactIn",
+                routePlan: [{ swapInfo: { label: "Meteora DLMM" } }],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            ),
+          );
+        },
+      },
+    );
+    expect(liveQuoteRequestedUrl).not.toContain("dexes=Whirlpool");
+    expect(liveBonkQuote.verificationTier).toBe("general-jupiter-sim");
+    expect(liveBonkQuote.mainnetSendEnabled).toBe(false);
+    expect(liveBonkQuote.stewardApprovalRequired).toBe(true);
+    expect(liveBonkQuote.quotePreview?.verificationTier).toBe("general-jupiter-sim");
+    expect(liveBonkQuote.quotePreview?.venue).toBe("jupiter-v2-general");
+    expect(liveBonkQuote.quotePreview?.routeLabels).toEqual(["Meteora DLMM"]);
+    expect(liveBonkQuote.quotePreview?.minimumOutputAtomic).toBe("49750000000");
 
     const clarifyRes = await runJson(["quote", "swap .1"]);
     expect(clarifyRes.code).toBe(0);
@@ -711,6 +747,15 @@ process.on("SIGTERM", () => process.exit(0));
         method: "tools/call",
         params: { name: "open_scouter_policy_update", arguments: {} },
       }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 13,
+        method: "tools/call",
+        params: {
+          name: "open_scouter_quote",
+          arguments: { text: "swap 10 USDC to JUP max 25 bps", mode: "live-quote" },
+        },
+      }),
     ];
 
     try {
@@ -723,6 +768,24 @@ process.on("SIGTERM", () => process.exit(0));
           rootDir: repoRoot,
           cwd: repoRoot,
           defaultOffline: true,
+          fetchFn: (input) => {
+            const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({
+                  inputMint: url.searchParams.get("inputMint"),
+                  outputMint: url.searchParams.get("outputMint"),
+                  inAmount: url.searchParams.get("amount"),
+                  outAmount: "20000000",
+                  otherAmountThreshold: "19950000",
+                  slippageBps: 25,
+                  swapMode: "ExactIn",
+                  routePlan: [{ swapInfo: { label: "Raydium CLMM" } }],
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              ),
+            );
+          },
           env: {
             OPEN_SCOUTER_STEWARD_PASSWORD: stewardSecret,
             OPEN_SCOUTER_BRIDGE_KEY: bridgeSecret,
@@ -730,8 +793,8 @@ process.on("SIGTERM", () => process.exit(0));
           },
         },
       });
-      expect(loopResult.requestsHandled).toBe(12);
-      expect(responses).toHaveLength(12);
+      expect(loopResult.requestsHandled).toBe(13);
+      expect(responses).toHaveLength(13);
 
       const serializedAll = JSON.stringify(responses);
       expect(serializedAll).not.toContain(stewardSecret);
@@ -788,6 +851,15 @@ process.on("SIGTERM", () => process.exit(0));
 
       expect(byId.get(11)?.error?.code).toBe(-32602);
       expect(byId.get(12)?.error?.code).toBe(-32602);
+
+      const liveJupQuote = (byId.get(13)?.result as { readonly structuredContent: CliNlQuoteReport }).structuredContent;
+      expect(liveJupQuote.mode).toBe("live-quote");
+      expect(liveJupQuote.verificationTier).toBe("general-jupiter-sim");
+      expect(liveJupQuote.mainnetSendEnabled).toBe(false);
+      expect(liveJupQuote.stewardApprovalRequired).toBe(true);
+      expect(liveJupQuote.quotePreview?.verificationTier).toBe("general-jupiter-sim");
+      expect(liveJupQuote.quotePreview?.venue).toBe("jupiter-v2-general");
+      expect(liveJupQuote.quotePreview?.minimumOutputAtomic).toBe("19950000");
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

@@ -852,6 +852,8 @@ async function handleResearchAndNlRoutes(ctx: RouteContext): Promise<boolean> {
           outputMint: parse.intent.outputMint,
           amountAtomic: parse.intent.inputAmountAtomic,
           slippageBps: parse.intent.slippageBps,
+          onlyOrcaWhirlpool: false,
+          verificationTier: "general-jupiter-sim",
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : "Live quote request failed";

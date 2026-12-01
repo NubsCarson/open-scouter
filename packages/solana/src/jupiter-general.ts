@@ -1,0 +1,979 @@
+import crypto from "node:crypto";
+import {
+  ATA_PROGRAM,
+  COMPUTE_BUDGET_PROGRAM,
+  FULL_BPS,
+  GOVERNED_SOLANA_SIGNING_GRANT_BRAND,
+  JUPITER_PROGRAM,
+  MEMO_PROGRAM,
+  STEWARD_DEFAULT_TENANT_ID,
+  SYSTEM_PROGRAM,
+  SolanaPolicyError,
+  TOKEN_2022_PROGRAM,
+  TOKEN_PROGRAM,
+  WRAPPED_SOL_MINT,
+  asAgentId,
+  asTenantId,
+  isWalletAddress,
+  parseWalletAddress,
+  type AgentId,
+  type GovernedSolanaSigningGrant,
+  type MessageDigest,
+  type TenantId,
+  type WalletAddress,
+} from "@open-scouter/core";
+import {
+  address,
+  getAddressDecoder,
+  getAddressEncoder,
+  type CompiledTransactionMessage,
+} from "@solana/kit";
+import {
+  decodeBase64Strict,
+  decodeCanonicalMessage,
+  minimumOutputBigInt,
+  normalizedSolanaMessageDigest,
+  sha256Hex,
+  type FixtureBuild,
+} from "./jupiter.ts";
+
+export const DEFAULT_MAX_SWAP_FEE_LAMPORTS = 5_000_000n;
+export const DEFAULT_MAX_RENT_LOCKED_LAMPORTS = 5_000_000n;
+
+export const GENERAL_OUTER_PROGRAM_ALLOWLIST: ReadonlySet<string> = new Set<string>([
+  JUPITER_PROGRAM,
+  SYSTEM_PROGRAM,
+  TOKEN_PROGRAM,
+  TOKEN_2022_PROGRAM,
+  ATA_PROGRAM,
+  COMPUTE_BUDGET_PROGRAM,
+  MEMO_PROGRAM,
+]);
+
+export type JupiterGeneralRouteKind =
+  | "route_v2"
+  | "shared_accounts_route_v2"
+  | "route"
+  | "shared_accounts_route"
+  | "exact_out_route_v2"
+  | "shared_accounts_exact_out_route_v2"
+  | "exact_out_route"
+  | "shared_accounts_exact_out_route";
+
+function anchorDiscriminator(name: string): Uint8Array {
+  const digest = crypto.createHash("sha256").update(`global:${name}`).digest();
+  return new Uint8Array(digest.subarray(0, 8));
+}
+
+export const JUPITER_ROUTE_DISCRIMINATORS: Readonly<Record<JupiterGeneralRouteKind, Uint8Array>> = {
+  route_v2: anchorDiscriminator("route_v2"),
+  shared_accounts_route_v2: anchorDiscriminator("shared_accounts_route_v2"),
+  route: anchorDiscriminator("route"),
+  shared_accounts_route: anchorDiscriminator("shared_accounts_route"),
+  exact_out_route_v2: anchorDiscriminator("exact_out_route_v2"),
+  shared_accounts_exact_out_route_v2: anchorDiscriminator("shared_accounts_exact_out_route_v2"),
+  exact_out_route: anchorDiscriminator("exact_out_route"),
+  shared_accounts_exact_out_route: anchorDiscriminator("shared_accounts_exact_out_route"),
+};
+
+const ROUTE_DISCRIMINATOR_ENTRIES = Object.entries(JUPITER_ROUTE_DISCRIMINATORS) as ReadonlyArray<
+  readonly [JupiterGeneralRouteKind, Uint8Array]
+>;
+
+export interface DecodedSplTokenAccount {
+  readonly mint: string;
+  readonly owner: string;
+  readonly amount: bigint;
+}
+
+export interface SimulationTokenBalance {
+  readonly mint: string;
+  readonly owner: string;
+  readonly amount: bigint | string;
+  readonly tokenProgram?: string;
+}
+
+export interface SimulationAccountState {
+  readonly pubkey: string;
+  readonly lamports: bigint | number | string;
+  readonly owner: string;
+  readonly data?: Uint8Array | string | readonly [string, string];
+  readonly tokenBalance?: SimulationTokenBalance;
+}
+
+export type SimulationAccountEntry = Omit<SimulationAccountState, "pubkey"> & {
+  readonly pubkey?: string;
+};
+
+export type SimulationAccountInput =
+  | readonly SimulationAccountState[]
+  | Readonly<Record<string, SimulationAccountEntry | null | undefined>>;
+
+export interface GeneralSwapMessageInspectionParams {
+  readonly messageBytes: Uint8Array;
+  readonly lookupTables?: ReadonlyMap<string, readonly string[]>;
+  readonly expectedOwner?: WalletAddress;
+}
+
+export interface GeneralSwapMessageInspection {
+  readonly signer: WalletAddress;
+  readonly outerProgramIds: readonly string[];
+  readonly routeKinds: readonly JupiterGeneralRouteKind[];
+  readonly resolvedAccountCount: number;
+  readonly executionPayloadDigest: MessageDigest;
+  readonly messageDigest: MessageDigest;
+}
+
+export interface GeneralSwapExpectedDeltas {
+  readonly owner: WalletAddress;
+  readonly inputMint: string;
+  readonly outputMint: string;
+  readonly maxInputAmountAtomic: bigint | string;
+  readonly quotedOutputAtomic: bigint | string;
+  readonly slippageBps: number;
+  readonly maxFeeLamports?: bigint | string;
+  readonly maxRentLockedLamports?: bigint | string;
+  readonly feeLamports?: bigint | string;
+}
+
+export interface GeneralSwapSimulationProof {
+  readonly owner: WalletAddress;
+  readonly inputMint: string;
+  readonly outputMint: string;
+  readonly inputSpentAtomic: bigint;
+  readonly outputReceivedAtomic: bigint;
+  readonly minimumOutputAtomic: bigint;
+  readonly quotedOutputAtomic: bigint;
+  readonly slippageBps: number;
+  readonly nativeSolDeltaLamports: bigint;
+  readonly rentLockedDeltaLamports: bigint;
+  readonly effectiveFeeLamports: bigint;
+  readonly tokenDeltasByMint: Readonly<Record<string, bigint>>;
+  readonly verificationTier: "general-jupiter-sim";
+}
+
+export interface DecodedGeneralBuildQuote {
+  readonly inputAmount: bigint;
+  readonly quotedOutput: bigint;
+  readonly slippageBps: number;
+  readonly minimumOutput: bigint;
+  readonly routeKind: JupiterGeneralRouteKind;
+  readonly routeLabels: readonly string[];
+}
+
+export interface GeneralGovernedSolanaSigningGrant extends GovernedSolanaSigningGrant {
+  readonly verificationTier: "general-jupiter-sim";
+}
+
+export interface MintGeneralGrantParams {
+  readonly messageBytes: Uint8Array;
+  readonly lookupTables?: ReadonlyMap<string, readonly string[]>;
+  readonly preAccounts: SimulationAccountInput;
+  readonly postAccounts: SimulationAccountInput;
+  readonly expected: GeneralSwapExpectedDeltas;
+  readonly tenantId?: TenantId;
+  readonly agentId?: AgentId;
+  readonly chainId?: string;
+}
+
+interface ParsedSimulationAccount {
+  readonly pubkey: string;
+  readonly lamports: bigint;
+  readonly owner: string;
+  readonly token: (DecodedSplTokenAccount & { readonly tokenProgram: string }) | null;
+}
+
+function bytesPrefixEqual(data: Uint8Array, prefix: Uint8Array): boolean {
+  if (data.length < prefix.length) return false;
+  for (let i = 0; i < prefix.length; i += 1) {
+    if (data[i] !== prefix[i]) return false;
+  }
+  return true;
+}
+
+export function classifyGeneralJupiterRoute(data: Uint8Array): JupiterGeneralRouteKind | null {
+  if (data.length < 8) return null;
+  for (const [kind, disc] of ROUTE_DISCRIMINATOR_ENTRIES) {
+    if (bytesPrefixEqual(data, disc)) {
+      return kind;
+    }
+  }
+  return null;
+}
+
+export function decodeSplTokenAccountState(data: Uint8Array): DecodedSplTokenAccount {
+  if (data.length < 72) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: "Truncated SPL token account data in simulation snapshot",
+    });
+  }
+  const decoder = getAddressDecoder();
+  const mint = decoder.decode(data.subarray(0, 32));
+  const owner = decoder.decode(data.subarray(32, 64));
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const amount = view.getBigUint64(64, true);
+  return { mint, owner, amount };
+}
+
+export function encodeSplTokenAccountData(
+  mint: string,
+  owner: string,
+  amount: bigint,
+  byteLength = 165,
+): Uint8Array {
+  if (byteLength < 72 || amount < 0n) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: "Invalid SPL token account parameters",
+    });
+  }
+  const encoder = getAddressEncoder();
+  const buf = new Uint8Array(byteLength);
+  buf.set(encoder.encode(address(mint)), 0);
+  buf.set(encoder.encode(address(owner)), 32);
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  view.setBigUint64(64, amount, true);
+  if (byteLength >= 109) {
+    buf[108] = 1;
+  }
+  return buf;
+}
+
+function parseNonNegativeBigInt(value: bigint | number | string, label: string): bigint {
+  if (typeof value === "bigint") {
+    if (value < 0n) {
+      throw new SolanaPolicyError({
+        code: "simulation_failed",
+        message: `${label} must be non-negative`,
+      });
+    }
+    return value;
+  }
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new SolanaPolicyError({
+        code: "simulation_failed",
+        message: `${label} must be a non-negative safe integer`,
+      });
+    }
+    return BigInt(value);
+  }
+  if (typeof value === "string" && /^[0-9]+$/.test(value)) {
+    return BigInt(value);
+  }
+  throw new SolanaPolicyError({
+    code: "simulation_failed",
+    message: `Invalid ${label} integer value`,
+  });
+}
+
+function resolveGeneralMessageAccounts(
+  compiled: CompiledTransactionMessage,
+  lookupTables: ReadonlyMap<string, readonly string[]>,
+): readonly string[] {
+  const accounts: string[] = [...compiled.staticAccounts];
+  if (compiled.version === 0 && compiled.addressTableLookups) {
+    const writable: string[] = [];
+    const readonlyList: string[] = [];
+    for (const lookup of compiled.addressTableLookups) {
+      const table = lookupTables.get(lookup.lookupTableAddress);
+      if (!table) {
+        throw new SolanaPolicyError({
+          code: "invalid_route",
+          message: `Unknown address lookup table ${lookup.lookupTableAddress}`,
+        });
+      }
+      for (const idx of lookup.writableIndexes) {
+        if (idx < 0 || idx >= table.length) {
+          throw new SolanaPolicyError({
+            code: "invalid_route",
+            message: "Address lookup table writable index out of bounds",
+          });
+        }
+        writable.push(table[idx]);
+      }
+      for (const idx of lookup.readonlyIndexes) {
+        if (idx < 0 || idx >= table.length) {
+          throw new SolanaPolicyError({
+            code: "invalid_route",
+            message: "Address lookup table readonly index out of bounds",
+          });
+        }
+        readonlyList.push(table[idx]);
+      }
+    }
+    accounts.push(...writable, ...readonlyList);
+  }
+  return accounts;
+}
+
+export function inspectGeneralSwapMessage(
+  params: GeneralSwapMessageInspectionParams,
+): GeneralSwapMessageInspection {
+  let compiled: ReturnType<typeof decodeCanonicalMessage>;
+  try {
+    compiled = decodeCanonicalMessage(params.messageBytes);
+  } catch (error) {
+    throw new SolanaPolicyError({
+      code: "invalid_transaction",
+      message: error instanceof Error ? error.message : String(error),
+    });
+  }
+  if (
+    compiled.version !== 0 ||
+    compiled.header.numSignerAccounts !== 1 ||
+    compiled.header.numReadonlySignerAccounts !== 0 ||
+    compiled.staticAccounts.length === 0
+  ) {
+    throw new SolanaPolicyError({
+      code: "invalid_transaction",
+      message: "General Jupiter swap requires a v0 message with one sole writable signer and fee payer",
+    });
+  }
+  const signer = parseWalletAddress(compiled.staticAccounts[0]);
+  if (!signer) {
+    throw new SolanaPolicyError({
+      code: "invalid_transaction",
+      message: "Invalid fee payer / signer address in general swap message",
+    });
+  }
+  if (params.expectedOwner !== undefined && signer !== params.expectedOwner) {
+    throw new SolanaPolicyError({
+      code: "invalid_transaction",
+      message: "Transaction signer and fee payer does not match owner Steward wallet",
+    });
+  }
+
+  const lookupTables = params.lookupTables ?? new Map<string, readonly string[]>();
+  const allAccounts = resolveGeneralMessageAccounts(compiled, lookupTables);
+  if (compiled.instructions.length === 0) {
+    throw new SolanaPolicyError({
+      code: "invalid_route",
+      message: "General swap message contains no instructions",
+    });
+  }
+
+  const outerProgramIds: string[] = [];
+  const routeKinds: JupiterGeneralRouteKind[] = [];
+
+  for (const ix of compiled.instructions) {
+    const program = allAccounts[ix.programAddressIndex];
+    if (!program || !GENERAL_OUTER_PROGRAM_ALLOWLIST.has(program)) {
+      throw new SolanaPolicyError({
+        code: "invalid_route",
+        message: `Top-level program ${program ?? "unknown"} is outside the general Jupiter outer program allowlist`,
+      });
+    }
+    outerProgramIds.push(program);
+    for (const index of ix.accountIndices ?? []) {
+      if (index < 0 || index >= allAccounts.length || !allAccounts[index]) {
+        throw new SolanaPolicyError({
+          code: "invalid_route",
+          message: "Instruction account index out of bounds in general swap message",
+        });
+      }
+    }
+    if (program === JUPITER_PROGRAM) {
+      const ixData = ix.data ? new Uint8Array(ix.data) : new Uint8Array(0);
+      const routeKind = classifyGeneralJupiterRoute(ixData);
+      if (routeKind === null) {
+        throw new SolanaPolicyError({
+          code: "invalid_route",
+          message: "Unrecognized Jupiter instruction discriminator in general swap message",
+        });
+      }
+      routeKinds.push(routeKind);
+    }
+  }
+
+  if (routeKinds.length === 0) {
+    throw new SolanaPolicyError({
+      code: "invalid_route",
+      message: "General swap message does not invoke a recognized Jupiter swap instruction",
+    });
+  }
+
+  const executionPayloadDigest = sha256Hex(params.messageBytes);
+  const messageDigest = normalizedSolanaMessageDigest(params.messageBytes);
+
+  return {
+    signer,
+    outerProgramIds,
+    routeKinds,
+    resolvedAccountCount: allAccounts.length,
+    executionPayloadDigest,
+    messageDigest,
+  };
+}
+
+function decodeRawAccountData(
+  raw: Uint8Array | string | readonly [string, string] | undefined,
+): Uint8Array | null {
+  if (raw === undefined) return null;
+  if (raw instanceof Uint8Array) return raw;
+  if (typeof raw === "string") {
+    return decodeBase64Strict(raw);
+  }
+  if (Array.isArray(raw) && raw.length >= 1 && typeof raw[0] === "string") {
+    return decodeBase64Strict(raw[0]);
+  }
+  throw new SolanaPolicyError({
+    code: "simulation_failed",
+    message: "Malformed account data in simulation snapshot",
+  });
+}
+
+function parseSimulationAccount(
+  pubkey: string,
+  entry: SimulationAccountEntry,
+): ParsedSimulationAccount {
+  if (!isWalletAddress(pubkey)) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: `Invalid account address ${pubkey} in simulation snapshot`,
+    });
+  }
+  const lamports = parseNonNegativeBigInt(entry.lamports, "account lamports");
+  const isTokenProgram = entry.owner === TOKEN_PROGRAM || entry.owner === TOKEN_2022_PROGRAM;
+  if (!isTokenProgram) {
+    return { pubkey, lamports, owner: entry.owner, token: null };
+  }
+
+  const rawBytes = decodeRawAccountData(entry.data);
+  const decodedFromData = rawBytes !== null ? decodeSplTokenAccountState(rawBytes) : null;
+  const fromStruct = entry.tokenBalance
+    ? {
+        mint: entry.tokenBalance.mint,
+        owner: entry.tokenBalance.owner,
+        amount: parseNonNegativeBigInt(entry.tokenBalance.amount, "token balance"),
+      }
+    : null;
+
+  if (decodedFromData && fromStruct) {
+    if (
+      decodedFromData.mint !== fromStruct.mint ||
+      decodedFromData.owner !== fromStruct.owner ||
+      decodedFromData.amount !== fromStruct.amount
+    ) {
+      throw new SolanaPolicyError({
+        code: "simulation_failed",
+        message: `Token account ${pubkey} structured balance disagrees with raw account bytes`,
+      });
+    }
+  }
+  const resolved = decodedFromData ?? fromStruct;
+  if (!resolved) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: `Token account ${pubkey} is missing decodable SPL balance data`,
+    });
+  }
+  if (!isWalletAddress(resolved.mint) || !isWalletAddress(resolved.owner)) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: `Token account ${pubkey} has invalid mint or owner address`,
+    });
+  }
+  if (resolved.mint === WRAPPED_SOL_MINT && lamports < resolved.amount) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: `Wrapped SOL account ${pubkey} lamports are smaller than its token balance`,
+    });
+  }
+  return {
+    pubkey,
+    lamports,
+    owner: entry.owner,
+    token: {
+      ...resolved,
+      tokenProgram: entry.owner,
+    },
+  };
+}
+
+function isAccountStateArray(
+  input: SimulationAccountInput,
+): input is readonly SimulationAccountState[] {
+  return Array.isArray(input);
+}
+
+function normalizeAccountSnapshot(
+  input: SimulationAccountInput,
+): Map<string, ParsedSimulationAccount> {
+  const map = new Map<string, ParsedSimulationAccount>();
+  if (isAccountStateArray(input)) {
+    for (const entry of input) {
+      if (map.has(entry.pubkey)) {
+        throw new SolanaPolicyError({
+          code: "simulation_failed",
+          message: `Duplicate account ${entry.pubkey} in simulation snapshot`,
+        });
+      }
+      map.set(entry.pubkey, parseSimulationAccount(entry.pubkey, entry));
+    }
+    return map;
+  }
+  for (const [pubkey, entry] of Object.entries(input)) {
+    if (entry === null || entry === undefined) continue;
+    if (entry.pubkey !== undefined && entry.pubkey !== pubkey) {
+      throw new SolanaPolicyError({
+        code: "simulation_failed",
+        message: `Mismatched account key ${pubkey} in simulation snapshot`,
+      });
+    }
+    map.set(pubkey, parseSimulationAccount(pubkey, entry));
+  }
+  return map;
+}
+
+function tokenAccountRentLamports(acct: ParsedSimulationAccount): bigint {
+  if (!acct.token) return 0n;
+  if (acct.token.mint === WRAPPED_SOL_MINT) {
+    return acct.lamports - acct.token.amount;
+  }
+  return acct.lamports;
+}
+
+interface VerifiedBalanceOutcome {
+  readonly inputSpentAtomic: bigint;
+  readonly outputReceivedAtomic: bigint;
+  readonly effectiveFeeLamports: bigint;
+}
+
+function verifyPairAccounting(params: {
+  readonly inputMint: string;
+  readonly outputMint: string;
+  readonly maxInputAmountAtomic: bigint;
+  readonly minimumOutputAtomic: bigint;
+  readonly maxFeeLamports: bigint;
+  readonly declaredFee: bigint | undefined;
+  readonly netSolEconomicDelta: bigint;
+  readonly tokenDeltasByMint: ReadonlyMap<string, bigint>;
+}): VerifiedBalanceOutcome {
+  const {
+    inputMint,
+    outputMint,
+    maxInputAmountAtomic,
+    minimumOutputAtomic,
+    maxFeeLamports,
+    declaredFee,
+    netSolEconomicDelta,
+    tokenDeltasByMint,
+  } = params;
+
+  if (declaredFee !== undefined && declaredFee > maxFeeLamports) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: `Simulated SOL fee ${declaredFee.toString()} exceeds maximum allowed fee ${maxFeeLamports.toString()}`,
+    });
+  }
+
+  if (inputMint === WRAPPED_SOL_MINT) {
+    const outputReceivedAtomic = tokenDeltasByMint.get(outputMint) ?? 0n;
+    if (outputReceivedAtomic < minimumOutputAtomic) {
+      throw new SolanaPolicyError({
+        code: "simulation_failed",
+        message: `Simulated output ${outputReceivedAtomic.toString()} is below ceiling minimum ${minimumOutputAtomic.toString()}`,
+      });
+    }
+    const totalSolSpent = -netSolEconomicDelta;
+    if (totalSolSpent <= 0n) {
+      throw new SolanaPolicyError({
+        code: "simulation_failed",
+        message: "Simulated SOL input spend must be positive",
+      });
+    }
+    if (declaredFee !== undefined) {
+      const inputSpentAtomic = totalSolSpent - declaredFee;
+      if (inputSpentAtomic <= 0n) {
+        throw new SolanaPolicyError({
+          code: "simulation_failed",
+          message: "Simulated SOL input spend must be positive",
+        });
+      }
+      if (inputSpentAtomic > maxInputAmountAtomic) {
+        throw new SolanaPolicyError({
+          code: "simulation_failed",
+          message: `Simulated SOL input spend ${inputSpentAtomic.toString()} exceeds maximum ${maxInputAmountAtomic.toString()}`,
+        });
+      }
+      return { inputSpentAtomic, outputReceivedAtomic, effectiveFeeLamports: declaredFee };
+    }
+    if (totalSolSpent > maxInputAmountAtomic + maxFeeLamports) {
+      throw new SolanaPolicyError({
+        code: "simulation_failed",
+        message: `Simulated SOL outflow ${totalSolSpent.toString()} exceeds input plus max fee ${(maxInputAmountAtomic + maxFeeLamports).toString()}`,
+      });
+    }
+    const inputSpentAtomic =
+      totalSolSpent > maxInputAmountAtomic ? maxInputAmountAtomic : totalSolSpent;
+    const effectiveFeeLamports =
+      totalSolSpent > maxInputAmountAtomic ? totalSolSpent - maxInputAmountAtomic : 0n;
+    return { inputSpentAtomic, outputReceivedAtomic, effectiveFeeLamports };
+  }
+
+  if (outputMint === WRAPPED_SOL_MINT) {
+    const inputSpentAtomic = -(tokenDeltasByMint.get(inputMint) ?? 0n);
+    if (inputSpentAtomic <= 0n) {
+      throw new SolanaPolicyError({
+        code: "simulation_failed",
+        message: "Simulated input token spend must be positive",
+      });
+    }
+    if (inputSpentAtomic > maxInputAmountAtomic) {
+      throw new SolanaPolicyError({
+        code: "simulation_failed",
+        message: `Simulated input token spend ${inputSpentAtomic.toString()} exceeds maximum ${maxInputAmountAtomic.toString()}`,
+      });
+    }
+    const effectiveFeeLamports = declaredFee ?? 0n;
+    const outputReceivedAtomic = netSolEconomicDelta + effectiveFeeLamports;
+    if (outputReceivedAtomic < minimumOutputAtomic) {
+      throw new SolanaPolicyError({
+        code: "simulation_failed",
+        message: `Simulated SOL output ${outputReceivedAtomic.toString()} is below ceiling minimum ${minimumOutputAtomic.toString()}`,
+      });
+    }
+    return { inputSpentAtomic, outputReceivedAtomic, effectiveFeeLamports };
+  }
+
+  const inputSpentAtomic = -(tokenDeltasByMint.get(inputMint) ?? 0n);
+  if (inputSpentAtomic <= 0n) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: "Simulated input token spend must be positive",
+    });
+  }
+  if (inputSpentAtomic > maxInputAmountAtomic) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: `Simulated input token spend ${inputSpentAtomic.toString()} exceeds maximum ${maxInputAmountAtomic.toString()}`,
+    });
+  }
+  const outputReceivedAtomic = tokenDeltasByMint.get(outputMint) ?? 0n;
+  if (outputReceivedAtomic < minimumOutputAtomic) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: `Simulated output ${outputReceivedAtomic.toString()} is below ceiling minimum ${minimumOutputAtomic.toString()}`,
+    });
+  }
+  const effectiveFeeLamports = netSolEconomicDelta < 0n ? -netSolEconomicDelta : 0n;
+  if (effectiveFeeLamports > maxFeeLamports) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: `Simulated SOL fee ${effectiveFeeLamports.toString()} exceeds maximum allowed fee ${maxFeeLamports.toString()}`,
+    });
+  }
+  if (declaredFee !== undefined && effectiveFeeLamports > declaredFee) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: `Simulated SOL outflow ${effectiveFeeLamports.toString()} exceeds declared fee ${declaredFee.toString()}`,
+    });
+  }
+  return { inputSpentAtomic, outputReceivedAtomic, effectiveFeeLamports };
+}
+
+export function verifyGeneralSwapSimulationDeltas(
+  preAccounts: SimulationAccountInput,
+  postAccounts: SimulationAccountInput,
+  expected: GeneralSwapExpectedDeltas,
+): GeneralSwapSimulationProof {
+  if (!isWalletAddress(expected.owner)) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: "Invalid owner wallet address in simulation expectation",
+    });
+  }
+  if (!isWalletAddress(expected.inputMint) || !isWalletAddress(expected.outputMint)) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: "Invalid input or output mint in simulation expectation",
+    });
+  }
+  if (expected.inputMint === expected.outputMint) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: "Input and output mints must be distinct",
+    });
+  }
+  const maxInputAmountAtomic = parseNonNegativeBigInt(
+    expected.maxInputAmountAtomic,
+    "maxInputAmountAtomic",
+  );
+  const quotedOutputAtomic = parseNonNegativeBigInt(
+    expected.quotedOutputAtomic,
+    "quotedOutputAtomic",
+  );
+  if (maxInputAmountAtomic <= 0n || quotedOutputAtomic <= 0n) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: "Swap input and quoted output amounts must be positive",
+    });
+  }
+  if (
+    !Number.isInteger(expected.slippageBps) ||
+    expected.slippageBps < 0 ||
+    expected.slippageBps >= FULL_BPS
+  ) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: "Slippage bps must be an integer between 0 and 9999",
+    });
+  }
+  const maxFeeLamports =
+    expected.maxFeeLamports !== undefined
+      ? parseNonNegativeBigInt(expected.maxFeeLamports, "maxFeeLamports")
+      : DEFAULT_MAX_SWAP_FEE_LAMPORTS;
+  const maxRentLockedLamports =
+    expected.maxRentLockedLamports !== undefined
+      ? parseNonNegativeBigInt(expected.maxRentLockedLamports, "maxRentLockedLamports")
+      : DEFAULT_MAX_RENT_LOCKED_LAMPORTS;
+  const declaredFee =
+    expected.feeLamports !== undefined
+      ? parseNonNegativeBigInt(expected.feeLamports, "feeLamports")
+      : undefined;
+
+  const minimumOutputAtomic = minimumOutputBigInt(quotedOutputAtomic, expected.slippageBps);
+
+  const preMap = normalizeAccountSnapshot(preAccounts);
+  const postMap = normalizeAccountSnapshot(postAccounts);
+
+  const preOwnerSol = preMap.get(expected.owner);
+  const postOwnerSol = postMap.get(expected.owner);
+  if (!preOwnerSol || !postOwnerSol) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: "Owner native SOL account missing from pre or post simulation snapshot",
+    });
+  }
+  const nativeSolDeltaLamports = postOwnerSol.lamports - preOwnerSol.lamports;
+
+  const ownerTokenKeys = new Set<string>();
+  for (const [pubkey, acct] of preMap.entries()) {
+    if (acct.token?.owner === expected.owner) {
+      ownerTokenKeys.add(pubkey);
+    }
+  }
+  for (const [pubkey, acct] of postMap.entries()) {
+    if (acct.token?.owner === expected.owner) {
+      ownerTokenKeys.add(pubkey);
+    }
+  }
+
+  const tokenDeltas = new Map<string, bigint>();
+  let preOwnedTokenRent = 0n;
+  let postOwnedTokenRent = 0n;
+
+  for (const pubkey of ownerTokenKeys) {
+    const preAcct = preMap.get(pubkey);
+    const postAcct = postMap.get(pubkey);
+    const preTok = preAcct?.token?.owner === expected.owner ? preAcct.token : null;
+    const postTok = postAcct?.token?.owner === expected.owner ? postAcct.token : null;
+
+    if (preTok && postAcct && !postTok) {
+      throw new SolanaPolicyError({
+        code: "simulation_failed",
+        message: `Owner token account ${pubkey} ownership was mutated during swap simulation`,
+      });
+    }
+    if (preTok && postTok && preTok.mint !== postTok.mint) {
+      throw new SolanaPolicyError({
+        code: "simulation_failed",
+        message: `Owner token account ${pubkey} mint was mutated during swap simulation`,
+      });
+    }
+
+    const mint = (preTok ?? postTok)?.mint;
+    if (!mint) continue;
+    const preAmt = preTok ? preTok.amount : 0n;
+    const postAmt = postTok ? postTok.amount : 0n;
+    const accountDelta = postAmt - preAmt;
+
+    const preRent = preTok && preAcct ? tokenAccountRentLamports(preAcct) : 0n;
+    const postRent = postTok && postAcct ? tokenAccountRentLamports(postAcct) : 0n;
+    preOwnedTokenRent += preRent;
+    postOwnedTokenRent += postRent;
+
+    if (mint !== expected.inputMint && mint !== expected.outputMint && accountDelta < 0n) {
+      throw new SolanaPolicyError({
+        code: "simulation_failed",
+        message: `Unexpected outflow of ${(-accountDelta).toString()} atoms from unrelated owner token account ${pubkey} (${mint})`,
+      });
+    }
+    if (
+      !preTok &&
+      postTok &&
+      mint !== expected.inputMint &&
+      mint !== expected.outputMint &&
+      mint !== WRAPPED_SOL_MINT &&
+      postRent > 0n
+    ) {
+      throw new SolanaPolicyError({
+        code: "simulation_failed",
+        message: `Unexpected rent paid to create unrelated owner token account ${pubkey} (${mint})`,
+      });
+    }
+
+    tokenDeltas.set(mint, (tokenDeltas.get(mint) ?? 0n) + accountDelta);
+  }
+
+  for (const [mint, delta] of tokenDeltas.entries()) {
+    if (mint !== expected.inputMint && mint !== expected.outputMint && delta < 0n) {
+      throw new SolanaPolicyError({
+        code: "simulation_failed",
+        message: `Unexpected net outflow of ${(-delta).toString()} atoms for unrelated token mint ${mint}`,
+      });
+    }
+  }
+
+  const rentLockedDeltaLamports = postOwnedTokenRent - preOwnedTokenRent;
+  if (rentLockedDeltaLamports > maxRentLockedLamports) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: `Simulated rent locked (${rentLockedDeltaLamports.toString()} lamports) exceeds limit ${maxRentLockedLamports.toString()}`,
+    });
+  }
+
+  const wsolTokenDelta = tokenDeltas.get(WRAPPED_SOL_MINT) ?? 0n;
+  const netSolEconomicDelta = nativeSolDeltaLamports + wsolTokenDelta + rentLockedDeltaLamports;
+
+  const outcome = verifyPairAccounting({
+    inputMint: expected.inputMint,
+    outputMint: expected.outputMint,
+    maxInputAmountAtomic,
+    minimumOutputAtomic,
+    maxFeeLamports,
+    declaredFee,
+    netSolEconomicDelta,
+    tokenDeltasByMint: tokenDeltas,
+  });
+
+  const tokenDeltasRecord: Record<string, bigint> = {};
+  for (const [mint, delta] of tokenDeltas.entries()) {
+    tokenDeltasRecord[mint] = delta;
+  }
+
+  return {
+    owner: expected.owner,
+    inputMint: expected.inputMint,
+    outputMint: expected.outputMint,
+    inputSpentAtomic: outcome.inputSpentAtomic,
+    outputReceivedAtomic: outcome.outputReceivedAtomic,
+    minimumOutputAtomic,
+    quotedOutputAtomic,
+    slippageBps: expected.slippageBps,
+    nativeSolDeltaLamports,
+    rentLockedDeltaLamports,
+    effectiveFeeLamports: outcome.effectiveFeeLamports,
+    tokenDeltasByMint: tokenDeltasRecord,
+    verificationTier: "general-jupiter-sim",
+  };
+}
+
+export function verifyGeneralBuildQuote(
+  build: FixtureBuild,
+  inputMint: string,
+  outputMint: string,
+  amount: bigint,
+  slippageBps: number,
+): DecodedGeneralBuildQuote {
+  if (!isWalletAddress(inputMint) || !isWalletAddress(outputMint) || inputMint === outputMint) {
+    throw new SolanaPolicyError({
+      code: "invalid_route",
+      message: "Expected distinct valid Solana mint addresses for general Jupiter swap",
+    });
+  }
+  if (amount <= 0n || !Number.isInteger(slippageBps) || slippageBps < 0 || slippageBps >= FULL_BPS) {
+    throw new SolanaPolicyError({
+      code: "invalid_route",
+      message: "Unsupported general Jupiter swap amount or slippage",
+    });
+  }
+  if (build.tipInstruction || (build.otherInstructions && build.otherInstructions.length > 0)) {
+    throw new SolanaPolicyError({
+      code: "invalid_route",
+      message: "Jupiter v2 build contains unsupported extra or tip instructions",
+    });
+  }
+  const swap = build.swapInstruction;
+  if (!swap || swap.programId !== JUPITER_PROGRAM || build.swapMode !== "ExactIn") {
+    throw new SolanaPolicyError({
+      code: "invalid_route",
+      message: "Unexpected Jupiter program or swap mode in general build",
+    });
+  }
+  const ixBytes = decodeBase64Strict(swap.data);
+  const routeKind = classifyGeneralJupiterRoute(ixBytes);
+  if (routeKind === null) {
+    throw new SolanaPolicyError({
+      code: "invalid_route",
+      message: "Unrecognized Jupiter route discriminator in general build",
+    });
+  }
+  if (
+    build.inputMint !== inputMint ||
+    build.outputMint !== outputMint ||
+    build.inAmount !== amount.toString() ||
+    build.slippageBps !== slippageBps
+  ) {
+    throw new SolanaPolicyError({
+      code: "invalid_route",
+      message: "General Jupiter build metadata does not match requested ExactIn swap",
+    });
+  }
+  const quotedOutput = parseNonNegativeBigInt(build.outAmount, "outAmount");
+  const threshold = parseNonNegativeBigInt(build.otherAmountThreshold, "otherAmountThreshold");
+  const minimumOutput = minimumOutputBigInt(quotedOutput, slippageBps);
+  if (threshold < minimumOutput) {
+    throw new SolanaPolicyError({
+      code: "invalid_route",
+      message: "General Jupiter build threshold understates ceiling minimum output",
+    });
+  }
+  const routePlanEntries: readonly (typeof build.routePlan)[number][] = Array.isArray(build.routePlan)
+    ? build.routePlan
+    : [];
+  const routeLabels = routePlanEntries
+    .map((entry) => entry?.swapInfo?.label)
+    .filter((label): label is string => typeof label === "string" && label.length > 0);
+  return {
+    inputAmount: amount,
+    quotedOutput,
+    slippageBps,
+    minimumOutput,
+    routeKind,
+    routeLabels,
+  };
+}
+
+export function mintGeneralGovernedSolanaSigningGrant(
+  params: MintGeneralGrantParams,
+): GeneralGovernedSolanaSigningGrant {
+  const inspection = inspectGeneralSwapMessage({
+    messageBytes: params.messageBytes,
+    lookupTables: params.lookupTables,
+    expectedOwner: params.expected.owner,
+  });
+  const proof = verifyGeneralSwapSimulationDeltas(
+    params.preAccounts,
+    params.postAccounts,
+    params.expected,
+  );
+  return Object.freeze({
+    [GOVERNED_SOLANA_SIGNING_GRANT_BRAND]: true as const,
+    tenantId: params.tenantId ?? asTenantId(STEWARD_DEFAULT_TENANT_ID),
+    agentId: params.agentId ?? asAgentId(inspection.signer),
+    chainId: params.chainId ?? "solana:mainnet-sim",
+    broadcast: false as const,
+    executionPayloadDigest: inspection.executionPayloadDigest,
+    messageDigest: inspection.messageDigest,
+    signer: inspection.signer,
+    decodedInputMint: proof.inputMint,
+    decodedOutputMint: proof.outputMint,
+    decodedInputAmount: proof.inputSpentAtomic.toString(),
+    decodedMinimumOutput: proof.minimumOutputAtomic.toString(),
+    decodedSlippageBps: proof.slippageBps,
+    verificationTier: "general-jupiter-sim" as const,
+  });
+}

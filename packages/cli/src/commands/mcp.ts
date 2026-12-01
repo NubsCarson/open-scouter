@@ -69,14 +69,14 @@ export const OPEN_SCOUTER_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "open_scouter_quote",
     description:
-      "Parse a natural-language Solana swap request into a verified read-only quote preview or clarification prompt (mainnetSendEnabled=false; Steward browser approval always required).",
+      "Parse a natural-language Solana swap request into a verified read-only quote preview or clarification prompt (offline-fixture uses strict-whirlpool-route-v2 SOL/USDC; live-quote uses general-jupiter-sim across any Solana SPL mint/AMM; mainnetSendEnabled=false; Steward browser approval always required).",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       required: ["text"],
       properties: {
-        text: { type: "string", minLength: 1, description: "Natural-language swap request (e.g. 'swap 0.1 SOL to USDC max 50 bps')." },
-        mode: { type: "string", enum: ["offline-fixture", "live-quote"], description: "Quote mode (defaults to offline-fixture)." },
+        text: { type: "string", minLength: 1, description: "Natural-language swap request (e.g. 'swap 0.1 SOL to USDC max 50 bps' or 'swap 0.1 SOL to BONK max 50 bps')." },
+        mode: { type: "string", enum: ["offline-fixture", "live-quote"], description: "Quote mode: offline-fixture (default, strict-whirlpool-route-v2) or live-quote (general-jupiter-sim for any Solana token/AMM)." },
       },
     },
   },

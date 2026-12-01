@@ -854,5 +854,6 @@ export async function mintGovernedSolanaSigningGrant(
     decodedInputAmount: decodedJupiter.inputAmount.toString(),
     decodedMinimumOutput: decodedJupiter.minimumOutput.toString(),
     decodedSlippageBps: decodedJupiter.slippageBps,
+    verificationTier: "strict-whirlpool-route-v2" as const,
   });
 }

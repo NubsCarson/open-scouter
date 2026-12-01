@@ -119,6 +119,8 @@ export interface PolicyAuditEvent {
   readonly timestamp: string
 }
 
+export type SwapVerificationTier = "strict-whirlpool-route-v2" | "general-jupiter-sim"
+
 export const GOVERNED_SOLANA_SIGNING_GRANT_BRAND: unique symbol = Symbol.for(
   "open-scouter.governed-solana-signing-grant",
 )
@@ -137,6 +139,7 @@ export interface GovernedSolanaSigningGrant {
   readonly decodedInputAmount: string
   readonly decodedMinimumOutput: string
   readonly decodedSlippageBps: number
+  readonly verificationTier?: SwapVerificationTier
 }
 
 export type StewardSignOutcome =

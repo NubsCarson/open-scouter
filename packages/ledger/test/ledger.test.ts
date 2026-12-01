@@ -1411,21 +1411,44 @@ describe('Durable SQLite swap ledger and loopback API T01-T08 (spec/ledger/index
     };
 
     const liveJupiter = new LiveJupiterClient({
-      fetchImpl: () =>
-        Promise.resolve(
+      fetchImpl: (input) => {
+        const url = new URL(String(input));
+        const inputMint = url.searchParams.get("inputMint") ?? USDC_MINT;
+        const outputMint = url.searchParams.get("outputMint") ?? WRAPPED_SOL_MINT;
+        const amount = url.searchParams.get("amount") ?? "50000000";
+        const slippageBps = Number(url.searchParams.get("slippageBps") ?? "50");
+        if (inputMint === WRAPPED_SOL_MINT && outputMint !== USDC_MINT) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                inputMint,
+                outputMint,
+                inAmount: amount,
+                outAmount: "50000000000",
+                otherAmountThreshold: "49750000000",
+                slippageBps,
+                swapMode: "ExactIn",
+                routePlan: [{ swapInfo: { label: "Raydium CLMM" } }],
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+        return Promise.resolve(
           new Response(
             JSON.stringify({
-              inputMint: USDC_MINT,
-              outputMint: WRAPPED_SOL_MINT,
-              inAmount: "50000000",
+              inputMint,
+              outputMint,
+              inAmount: amount,
               outAmount: "554556020",
               otherAmountThreshold: "551783240",
-              slippageBps: 50,
+              slippageBps,
               swapMode: "ExactIn",
             }),
             { status: 200 },
           ),
-        ),
+        );
+      },
     });
     const market = makeMarketResearchHandle({
       fetchImpl: marketFetch,
@@ -1552,6 +1575,23 @@ describe('Durable SQLite swap ledger and loopback API T01-T08 (spec/ledger/index
       expect(liveQuoteBody.parse.status).toBe("ready");
       expect(liveQuoteBody.liveQuote?.mainnetSendEnabled).toBe(false);
       expect(liveQuoteBody.liveQuote?.minimumOutputAtomic).toBe("551783240");
+      expect(liveQuoteBody.liveQuote?.verificationTier).toBe("general-jupiter-sim");
+
+      const bonkLiveQuoteRes = await sendHttpRequest({
+        port: server.port,
+        method: "POST",
+        path: "/v1/swap-plans/nl",
+        token: ownerToken,
+        body: { text: "swap 0.1 SOL to BONK max 50 bps", mode: "live-quote" },
+      });
+      expect(bonkLiveQuoteRes.status).toBe(200);
+      const bonkLiveQuoteBody = bonkLiveQuoteRes.json as NlSwapPlanResponse;
+      expect(bonkLiveQuoteBody.parse.status).toBe("ready");
+      expect(bonkLiveQuoteBody.liveQuote?.verificationTier).toBe("general-jupiter-sim");
+      expect(bonkLiveQuoteBody.liveQuote?.venue).toBe("jupiter-v2-general");
+      expect(bonkLiveQuoteBody.liveQuote?.routeLabels).toEqual(["Raydium CLMM"]);
+      expect(bonkLiveQuoteBody.liveQuote?.minimumOutputAtomic).toBe("49750000000");
+      expect(bonkLiveQuoteBody.liveQuote?.mainnetSendEnabled).toBe(false);
 
       const nlPlanRes = await sendHttpRequest({
         port: server.port,

@@ -14,6 +14,7 @@ import type {
   StewardPolicyCaps,
   StewardPolicyRule,
   StewardWalletStatus,
+  SwapVerificationTier,
 } from "./policy.vibe"
 
 export interface ApiErrorDto {
@@ -240,6 +241,8 @@ export interface LogoutResponseDto {
   readonly ok: true
 }
 
+export type SwapVenueName = "jupiter-orca-whirlpool" | "jupiter-v2-general"
+
 export interface NlSwapIntent {
   readonly direction: SwapDirectionName
   readonly inputMint: string
@@ -247,7 +250,7 @@ export interface NlSwapIntent {
   readonly inputAmountAtomic: string
   readonly inputDisplay: string
   readonly slippageBps: number
-  readonly venue: "jupiter-orca-whirlpool"
+  readonly venue: SwapVenueName
 }
 
 export type NlSwapParseResult =
@@ -267,7 +270,9 @@ export interface LiveQuotePreviewDto {
   readonly quotedOutputAtomic: string
   readonly minimumOutputAtomic: string
   readonly slippageBps: number
-  readonly venue: "jupiter-orca-whirlpool"
+  readonly venue: SwapVenueName
+  readonly verificationTier?: SwapVerificationTier
+  readonly routeLabels?: readonly string[]
   readonly mainnetSendEnabled: false
   readonly fetchedAt: string
 }

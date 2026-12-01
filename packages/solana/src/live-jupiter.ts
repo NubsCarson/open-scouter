@@ -1,13 +1,21 @@
 import {
   SolanaPolicyError,
+  USDC_MINT,
+  WRAPPED_SOL_MINT,
+  isWalletAddress,
   type DecodedExactInput,
   type LiveQuotePreviewDto,
+  type SwapVerificationTier,
 } from "@open-scouter/core";
 import {
   defaultMainnetSendEnabled,
   maxNlSlippageBps,
   minNlSlippageBps,
 } from "../gen/solana.ts";
+import {
+  verifyGeneralBuildQuote,
+  type DecodedGeneralBuildQuote,
+} from "./jupiter-general.ts";
 import {
   minimumOutputBigInt,
   verifyBuildQuote,
@@ -36,6 +44,7 @@ export interface LiveQuoteParams {
   readonly amountAtomic: string;
   readonly slippageBps: number;
   readonly onlyOrcaWhirlpool?: boolean;
+  readonly verificationTier?: SwapVerificationTier;
 }
 
 export interface LiveBuildParams extends LiveQuoteParams {
@@ -46,6 +55,21 @@ export interface LiveVerifiedBuildResult {
   readonly build: FixtureBuild;
   readonly decoded: DecodedExactInput;
   readonly preview: LiveQuotePreviewDto;
+  readonly verificationTier: "strict-whirlpool-route-v2";
+}
+
+export interface LiveGeneralBuildResult {
+  readonly build: FixtureBuild;
+  readonly decoded: DecodedGeneralBuildQuote;
+  readonly preview: LiveQuotePreviewDto;
+  readonly verificationTier: "general-jupiter-sim";
+}
+
+export function isStrictWhirlpoolPair(inputMint: string, outputMint: string): boolean {
+  return (
+    (inputMint === WRAPPED_SOL_MINT && outputMint === USDC_MINT) ||
+    (inputMint === USDC_MINT && outputMint === WRAPPED_SOL_MINT)
+  );
 }
 
 export function isMainnetSendEnabled(
@@ -57,6 +81,12 @@ export function isMainnetSendEnabled(
   return env.OPEN_SCOUTER_ALLOW_MAINNET_SEND === "true";
 }
 
+interface RawJupiterRoutePlanItem {
+  readonly swapInfo?: {
+    readonly label?: string;
+  };
+}
+
 interface RawJupiterQuoteResponse {
   readonly inputMint?: string;
   readonly outputMint?: string;
@@ -65,6 +95,43 @@ interface RawJupiterQuoteResponse {
   readonly otherAmountThreshold?: string;
   readonly slippageBps?: number;
   readonly swapMode?: string;
+  readonly routePlan?: readonly RawJupiterRoutePlanItem[];
+}
+
+function extractRouteLabels(routePlan: readonly RawJupiterRoutePlanItem[] | undefined): readonly string[] {
+  if (!routePlan || !Array.isArray(routePlan)) return [];
+  const items: readonly RawJupiterRoutePlanItem[] = routePlan;
+  const labels: string[] = [];
+  for (const item of items) {
+    const label = item?.swapInfo?.label;
+    if (typeof label === "string" && label.length > 0) {
+      labels.push(label);
+    }
+  }
+  return labels;
+}
+
+function resolveQuoteVerificationTier(params: LiveQuoteParams): SwapVerificationTier {
+  if (params.verificationTier === "general-jupiter-sim" || params.onlyOrcaWhirlpool === false) {
+    return "general-jupiter-sim";
+  }
+  if (params.verificationTier === "strict-whirlpool-route-v2") {
+    if (!isStrictWhirlpoolPair(params.inputMint, params.outputMint)) {
+      throw new SolanaPolicyError({
+        code: "invalid_route",
+        message: "strict-whirlpool-route-v2 tier only supports native SOL and canonical USDC",
+      });
+    }
+    return "strict-whirlpool-route-v2";
+  }
+  if (params.onlyOrcaWhirlpool === true) {
+    return isStrictWhirlpoolPair(params.inputMint, params.outputMint)
+      ? "strict-whirlpool-route-v2"
+      : "general-jupiter-sim";
+  }
+  return isStrictWhirlpoolPair(params.inputMint, params.outputMint)
+    ? "strict-whirlpool-route-v2"
+    : "general-jupiter-sim";
 }
 
 async function fetchJsonWithTimeout(
@@ -116,6 +183,18 @@ export class LiveJupiterClient {
   }
 
   async getQuote(params: LiveQuoteParams): Promise<LiveQuotePreviewDto> {
+    if (!isWalletAddress(params.inputMint) || !isWalletAddress(params.outputMint)) {
+      throw new SolanaPolicyError({
+        code: "invalid_route",
+        message: "Input and output mints must be valid Solana base58 addresses",
+      });
+    }
+    if (params.inputMint === params.outputMint) {
+      throw new SolanaPolicyError({
+        code: "invalid_route",
+        message: "Input and output mints must be distinct",
+      });
+    }
     if (
       !Number.isInteger(params.slippageBps) ||
       params.slippageBps < minNlSlippageBps ||
@@ -136,6 +215,7 @@ export class LiveJupiterClient {
       throw new SolanaPolicyError({ code: "invalid_route", message: "Input amount must be positive" });
     }
 
+    const tier = resolveQuoteVerificationTier(params);
     const query = new URLSearchParams({
       inputMint: params.inputMint,
       outputMint: params.outputMint,
@@ -143,7 +223,7 @@ export class LiveJupiterClient {
       slippageBps: String(params.slippageBps),
       swapMode: "ExactIn",
     });
-    if (params.onlyOrcaWhirlpool !== false) {
+    if (tier === "strict-whirlpool-route-v2") {
       query.set("dexes", "Whirlpool");
     }
 
@@ -180,6 +260,8 @@ export class LiveJupiterClient {
       });
     }
 
+    const routeLabels = extractRouteLabels(raw.routePlan);
+
     return {
       inputMint: params.inputMint,
       outputMint: params.outputMint,
@@ -187,7 +269,9 @@ export class LiveJupiterClient {
       quotedOutputAtomic: quotedOut.toString(),
       minimumOutputAtomic: requiredMinimum.toString(),
       slippageBps: params.slippageBps,
-      venue: "jupiter-orca-whirlpool",
+      venue: tier === "strict-whirlpool-route-v2" ? "jupiter-orca-whirlpool" : "jupiter-v2-general",
+      verificationTier: tier,
+      ...(routeLabels.length > 0 ? { routeLabels } : {}),
       mainnetSendEnabled: false,
       fetchedAt: this.nowIso(),
     };
@@ -254,6 +338,7 @@ export class LiveJupiterClient {
     return {
       build,
       decoded,
+      verificationTier: "strict-whirlpool-route-v2",
       preview: {
         inputMint: params.inputMint,
         outputMint: params.outputMint,
@@ -262,6 +347,85 @@ export class LiveJupiterClient {
         minimumOutputAtomic: decoded.minimumOutput.toString(),
         slippageBps: decoded.slippageBps,
         venue: "jupiter-orca-whirlpool",
+        verificationTier: "strict-whirlpool-route-v2",
+        mainnetSendEnabled: false,
+        fetchedAt: this.nowIso(),
+      },
+    };
+  }
+
+  async getGeneralBuild(params: LiveBuildParams): Promise<LiveGeneralBuildResult> {
+    if (
+      !Number.isInteger(params.slippageBps) ||
+      params.slippageBps < minNlSlippageBps ||
+      params.slippageBps > maxNlSlippageBps
+    ) {
+      throw new SolanaPolicyError({
+        code: "invalid_route",
+        message: `Slippage ${params.slippageBps} bps outside allowed range ${minNlSlippageBps}..${maxNlSlippageBps}`,
+      });
+    }
+    let amountBig: bigint;
+    try {
+      amountBig = BigInt(params.amountAtomic);
+    } catch {
+      throw new SolanaPolicyError({ code: "invalid_route", message: "Invalid atomic input amount" });
+    }
+    if (amountBig <= 0n) {
+      throw new SolanaPolicyError({ code: "invalid_route", message: "Input amount must be positive" });
+    }
+    if (!isWalletAddress(params.taker)) {
+      throw new SolanaPolicyError({ code: "invalid_route", message: "Invalid taker wallet address" });
+    }
+    const query = new URLSearchParams({
+      inputMint: params.inputMint,
+      outputMint: params.outputMint,
+      amount: amountBig.toString(),
+      taker: params.taker,
+      slippageBps: String(params.slippageBps),
+      wrapAndUnwrapSol: "true",
+      transactionVersion: "0",
+    });
+
+    const raw = (await fetchJsonWithTimeout(
+      this.fetchImpl,
+      `${this.baseUrl}/swap/v2/build?${query.toString()}`,
+      { method: "GET", headers: this.headers() },
+      this.timeoutMs,
+    )) as Omit<FixtureBuild, "taker"> & { readonly taker?: string };
+
+    if (typeof raw !== "object" || raw === null) {
+      throw new SolanaPolicyError({
+        code: "invalid_route",
+        message: "Jupiter v2 general build response was malformed",
+      });
+    }
+    const build: FixtureBuild = {
+      ...raw,
+      taker: raw.taker ?? params.taker,
+    };
+    const decoded = verifyGeneralBuildQuote(
+      build,
+      params.inputMint,
+      params.outputMint,
+      amountBig,
+      params.slippageBps,
+    );
+
+    return {
+      build,
+      decoded,
+      verificationTier: "general-jupiter-sim",
+      preview: {
+        inputMint: params.inputMint,
+        outputMint: params.outputMint,
+        inputAmountAtomic: decoded.inputAmount.toString(),
+        quotedOutputAtomic: decoded.quotedOutput.toString(),
+        minimumOutputAtomic: decoded.minimumOutput.toString(),
+        slippageBps: decoded.slippageBps,
+        venue: "jupiter-v2-general",
+        verificationTier: "general-jupiter-sim",
+        ...(decoded.routeLabels.length > 0 ? { routeLabels: decoded.routeLabels } : {}),
         mainnetSendEnabled: false,
         fetchedAt: this.nowIso(),
       },

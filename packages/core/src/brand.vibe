@@ -6,6 +6,7 @@ export const ORCA_WHIRLPOOL_PROGRAM = "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3ucty
 export const WRAPPED_SOL_MINT = "So11111111111111111111111111111111111111112" as const
 export const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" as const
 export const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA" as const
+export const TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" as const
 export const ATA_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL" as const
 export const SYSTEM_PROGRAM = "11111111111111111111111111111111" as const
 export const COMPUTE_BUDGET_PROGRAM = "ComputeBudget111111111111111111111111111111" as const

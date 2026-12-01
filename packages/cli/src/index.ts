@@ -27,6 +27,22 @@ export {
   type MarketQueryReport,
 } from "./commands/market.ts";
 export {
+  MCP_PROTOCOL_VERSION,
+  MCP_SERVER_NAME,
+  OPEN_SCOUTER_MCP_TOOLS,
+  describeMcpServer,
+  handleMcpJsonLine,
+  handleMcpJsonRpcRequest,
+  mcpCommand,
+  runMcpStdioLoop,
+  type JsonRpcError,
+  type JsonRpcRequest,
+  type JsonRpcResponse,
+  type McpServerRuntime,
+  type McpToolDefinition,
+  type OpenScouterMcpToolName,
+} from "./commands/mcp.ts";
+export {
   REQUIRED_ENV_VAR_NAMES,
   REQUIRED_KEYCHAIN_ITEMS,
   migrateCommand,

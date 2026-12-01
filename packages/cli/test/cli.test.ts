@@ -6,20 +6,24 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { Readable } from "node:stream";
 import { PGlite } from "@electric-sql/pglite";
-import { WRAPPED_SOL_MINT, type MarketResearchHandle, type WalletAddress } from "@open-scouter/core";
+import { DEFAULT_STEWARD_POLICY_CAPS, WRAPPED_SOL_MINT, type MarketResearchHandle, type WalletAddress } from "@open-scouter/core";
 import { Effect } from "effect";
 import { describe, expect, test } from "vitest";
 import {
+  MCP_PROTOCOL_VERSION,
   buildServiceEnvironment,
   commands,
   createStewardWalletRecord,
   runCli,
   runMarketQuery,
+  runMcpStdioLoop,
   runNlQuote,
   validateServiceConfigs,
   type CliIo,
   type CliNlQuoteReport,
+  type JsonRpcResponse,
   type MarketQueryReport,
   type MigrationManifest,
   type RuntimeStatusSnapshot,
@@ -104,7 +108,7 @@ describe('Open Scouter CLI operational levers (spec/custody/index.md, "Story: En
     const listed = (helpRes.json.data as { readonly commands: readonly { readonly name: string }[] }).commands.map(
       (cmd) => cmd.name,
     );
-    expect(listed).toEqual(["doctor", "migrate", "custody", "serve", "market", "quote", "up", "status", "rehearse"]);
+    expect(listed).toEqual(["doctor", "migrate", "custody", "serve", "market", "mcp", "quote", "up", "status", "rehearse"]);
 
     const unknown = await runJson(["does-not-exist"]);
     expect(unknown.code).toBe(2);
@@ -600,5 +604,192 @@ process.on("SIGTERM", () => process.exit(0));
       },
     );
     expect(customParse.parse.status).toBe("clarify");
+  });
+
+  test('mcp command exposes 6 airgap-safe JSON-RPC 2.0 stdio tools with zero signing/mutation tools and zero secret leaks (spec/custody/index.md, "Story: Enforce Steward-only custody, isolated secrets, and owner-only policy controls")', async () => {
+    const describeRes = await runJson(["mcp", "--describe"]);
+    expect(describeRes.code).toBe(0);
+    const catalog = describeRes.json.data as {
+      readonly protocolVersion: string;
+      readonly airgap: { readonly signingToolsExposed: number; readonly policyMutationToolsExposed: number };
+      readonly tools: readonly { readonly name: string }[];
+    };
+    expect(catalog.protocolVersion).toBe(MCP_PROTOCOL_VERSION);
+    expect(catalog.airgap.signingToolsExposed).toBe(0);
+    expect(catalog.airgap.policyMutationToolsExposed).toBe(0);
+    expect(catalog.tools.map((t) => t.name)).toEqual([
+      "open_scouter_quote",
+      "open_scouter_market_token",
+      "open_scouter_market_protocol",
+      "open_scouter_portfolio",
+      "open_scouter_status",
+      "open_scouter_policy_read",
+    ]);
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "open-scouter-mcp-"));
+    const stateDir = path.join(tmpRoot, "state");
+    const ledgerDir = path.join(stateDir, "ledger");
+    fs.mkdirSync(ledgerDir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(stateDir, 0o700);
+    const ownerWallet = "BLjtCRN7w2x6y3A8f8T7gH5qU1vN4kP9mR6sW2xZ1APy";
+    const db = new DatabaseSync(path.join(ledgerDir, "application.sqlite3"));
+    db.exec(`
+      CREATE TABLE custody_policies(
+        owner TEXT PRIMARY KEY,
+        policy_version TEXT NOT NULL,
+        caps TEXT NOT NULL,
+        rules TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+    const customCaps = { ...DEFAULT_STEWARD_POLICY_CAPS, maxSlippageBps: 35, dailyCapLamports: "500000000" };
+    db.prepare(
+      "INSERT INTO custody_policies(owner, policy_version, caps, rules, updated_at) VALUES (?, ?, ?, ?, ?)",
+    ).run(ownerWallet, "v-mcp-test-2", JSON.stringify(customCaps), "[]", 1_765_000_000);
+    db.close();
+
+    const stewardSecret = "steward-password-never-leak-mcp-999";
+    const bridgeSecret = "bridge-key-never-leak-mcp-888";
+    const birdeyeSecret = "birdeye-key-never-leak-mcp-777";
+    const responses: JsonRpcResponse[] = [];
+    const lines = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: MCP_PROTOCOL_VERSION } }),
+      JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "open_scouter_quote", arguments: { text: "swap 0.1 SOL to USDC max 50 bps" } },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "open_scouter_quote", arguments: { text: "swap .1" } },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: { name: "open_scouter_market_token", arguments: { query: "SOL", offline: true } },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: { name: "open_scouter_market_protocol", arguments: { slug: "jupiter", offline: true } },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 8,
+        method: "tools/call",
+        params: { name: "open_scouter_portfolio", arguments: { wallet: ownerWallet, offline: true } },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 9,
+        method: "tools/call",
+        params: { name: "open_scouter_status", arguments: { stateDir } },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: { name: "open_scouter_policy_read", arguments: { stateDir, owner: ownerWallet } },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 11,
+        method: "tools/call",
+        params: { name: "open_scouter_sign_swap", arguments: {} },
+      }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 12,
+        method: "tools/call",
+        params: { name: "open_scouter_policy_update", arguments: {} },
+      }),
+    ];
+
+    try {
+      const loopResult = await runMcpStdioLoop({
+        input: Readable.from([`${lines.join("\n")}\n`]),
+        writeOut: (chunk) => {
+          responses.push(JSON.parse(chunk) as JsonRpcResponse);
+        },
+        runtime: {
+          rootDir: repoRoot,
+          cwd: repoRoot,
+          defaultOffline: true,
+          env: {
+            OPEN_SCOUTER_STEWARD_PASSWORD: stewardSecret,
+            OPEN_SCOUTER_BRIDGE_KEY: bridgeSecret,
+            BIRDEYE_API_KEY: birdeyeSecret,
+          },
+        },
+      });
+      expect(loopResult.requestsHandled).toBe(12);
+      expect(responses).toHaveLength(12);
+
+      const serializedAll = JSON.stringify(responses);
+      expect(serializedAll).not.toContain(stewardSecret);
+      expect(serializedAll).not.toContain(bridgeSecret);
+      expect(serializedAll).not.toContain(birdeyeSecret);
+
+      const byId = new Map(responses.map((res) => [res.id, res]));
+      const initResult = byId.get(1)?.result as { readonly protocolVersion: string; readonly serverInfo: { readonly name: string } };
+      expect(initResult.protocolVersion).toBe(MCP_PROTOCOL_VERSION);
+      expect(initResult.serverInfo.name).toBe("open-scouter-mcp");
+      expect(byId.get(2)?.result).toEqual({});
+
+      const listed = (byId.get(3)?.result as { readonly tools: readonly { readonly name: string }[] }).tools.map((t) => t.name);
+      expect(listed).toHaveLength(6);
+      expect(listed.some((name) => /sign|approve|policy_update|policy_write|secret|key/i.test(name))).toBe(false);
+
+      const quoteReady = (byId.get(4)?.result as { readonly structuredContent: CliNlQuoteReport }).structuredContent;
+      expect(quoteReady.parse.status).toBe("ready");
+      expect(quoteReady.mainnetSendEnabled).toBe(false);
+      expect(quoteReady.stewardApprovalRequired).toBe(true);
+      expect(quoteReady.quotePreview?.minimumOutputAtomic).toBe("8968977");
+
+      const quoteClarify = (byId.get(5)?.result as { readonly structuredContent: CliNlQuoteReport }).structuredContent;
+      expect(quoteClarify.parse.status).toBe("clarify");
+
+      const tokenResult = (byId.get(6)?.result as { readonly structuredContent: { readonly symbol: string; readonly source: string } }).structuredContent;
+      expect(tokenResult.symbol).toBe("SOL");
+      expect(tokenResult.source).toBe("dexscreener");
+
+      const protoResult = (byId.get(7)?.result as { readonly structuredContent: { readonly slug: string; readonly source: string } }).structuredContent;
+      expect(protoResult.slug).toBe("jupiter");
+      expect(protoResult.source).toBe("defillama");
+
+      const portfolioResult = (byId.get(8)?.result as { readonly structuredContent: { readonly wallet: string; readonly mode: string } }).structuredContent;
+      expect(portfolioResult.wallet).toBe(ownerWallet);
+      expect(portfolioResult.mode).toBe("offline-fixture");
+
+      const statusResult = (byId.get(9)?.result as { readonly structuredContent: { readonly custody: string; readonly mainnetSendEnabled: boolean } }).structuredContent;
+      expect(statusResult.custody).toBe("steward");
+      expect(statusResult.mainnetSendEnabled).toBe(false);
+
+      const policyResult = (byId.get(10)?.result as {
+        readonly structuredContent: {
+          readonly source: string;
+          readonly policyVersion: string;
+          readonly mutatingAllowed: boolean;
+          readonly caps: { readonly maxSlippageBps: number };
+        };
+      }).structuredContent;
+      expect(policyResult.source).toBe("sqlite");
+      expect(policyResult.policyVersion).toBe("v-mcp-test-2");
+      expect(policyResult.caps.maxSlippageBps).toBe(35);
+      expect(policyResult.mutatingAllowed).toBe(false);
+
+      expect(byId.get(11)?.error?.code).toBe(-32602);
+      expect(byId.get(12)?.error?.code).toBe(-32602);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

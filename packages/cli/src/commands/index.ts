@@ -2,6 +2,7 @@ import type { RegisteredCommand } from "../runner.ts";
 import { custodyCommand } from "./custody.ts";
 import { doctorCommand } from "./doctor.ts";
 import { marketCommand } from "./market.ts";
+import { mcpCommand } from "./mcp.ts";
 import { migrateCommand } from "./migrate.ts";
 import { quoteCommand } from "./quote.ts";
 import { serveCommand } from "./serve.ts";
@@ -13,6 +14,7 @@ export const commands: readonly RegisteredCommand[] = [
   custodyCommand,
   serveCommand,
   marketCommand,
+  mcpCommand,
   quoteCommand,
   upCommand,
   statusCommand,

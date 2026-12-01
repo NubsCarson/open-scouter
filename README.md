@@ -57,6 +57,7 @@ Open `http://127.0.0.1:8782` to copy the `/SKILL.md` onboarding prompt, launch y
 
 Additional CLI commands (all support `--json`):
 
+- `pnpm cli mcp [--describe] [--offline] [--state <dir>] [--json]` — Zero-dependency JSON-RPC 2.0 `stdio` MCP server exposing 6 strictly airgap-safe tools (`open_scouter_quote`, `open_scouter_market_token`, `open_scouter_market_protocol`, `open_scouter_portfolio`, `open_scouter_status`, `open_scouter_policy_read`; zero signing or policy-mutation tools).
 - `pnpm cli quote "<nl-text>" [--mode offline-fixture|live-quote] [--json]` — Parse natural-language swaps (`1–500 bps`, ready / clarify / rejected) and compute a read-only quote preview (`mainnetSendEnabled: false`, Steward browser approval required).
 - `pnpm cli market [--token <query>] [--protocol <slug>] [--portfolio <wallet>] [--mode offline-fixture|live-rpc] [--offline] [--json]` — Read-only Solana token (DexScreener / optional `BIRDEYE_API_KEY`), DeFiLlama protocol TVL, and Steward wallet portfolio lookups.
 - `pnpm cli migrate --source <old-state> --target <new-state> [--source-tenant <t>] [--verify-custody] [--copy-vision] [--dry-run] [--json]` — Strictly read-only, WAL-safe state migration (`browser-auth.sqlite` + `-wal` checkpointed in target only, stale PGlite locks stripped in target only, `chain.sqlite3` replayed via `litesvm`, `vision/` referenced read-only by default).
@@ -65,6 +66,21 @@ Additional CLI commands (all support `--json`):
 - `pnpm cli status [--state <dir>] [--json]` — Inspect workspace packages, specs, fixture provenance, and local runtime status.
 - `pnpm cli rehearse [--state <dir>] [--direction sol-to-usdc|usdc-to-sol] [--json]` — Non-destructive OB-02 fixture, LiteSVM compile+simulate, SQLite, and PGlite rehearsal check.
 - `pnpm dev` — Start Vite web dev server alongside VibeStack Spec Studio.
+
+### MCP Configuration (`stdio`)
+
+Register the airgap-safe MCP server in Codex, Claude Code, Antigravity, Cursor, OpenClaw, or Hermes:
+
+```json
+{
+  "mcpServers": {
+    "open-scouter": {
+      "command": "pnpm",
+      "args": ["--dir", "<repo>", "cli", "mcp"]
+    }
+  }
+}
+```
 
 ## Verification
 

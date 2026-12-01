@@ -619,6 +619,76 @@ process.on("SIGTERM", () => process.exit(0));
     expect(liveBonkQuote.quotePreview?.routeLabels).toEqual(["Meteora DLMM"]);
     expect(liveBonkQuote.quotePreview?.minimumOutputAtomic).toBe("49750000000");
 
+    const badVerifyMode = await runJson(["quote", "swap 0.1 SOL to USDC", "--verify-sim"]);
+    expect(badVerifyMode.code).toBe(2);
+    const badVerifyTaker = await runJson([
+      "quote",
+      "swap 0.1 SOL to USDC",
+      "--mode",
+      "live-quote",
+      "--verify-sim",
+    ]);
+    expect(badVerifyTaker.code).toBe(2);
+
+    const unknownMint = "MEW1gQWJ3nEXg2qgERiKu7FAFj79PHvQVREQUzScPP5";
+    const unknownOffline = await runJson(["quote", `swap 100 ${unknownMint} to SOL`]);
+    expect(unknownOffline.code).toBe(0);
+    expect((unknownOffline.json.data as CliNlQuoteReport).parse.status).toBe("clarify");
+
+    const unknownLive = await runNlQuote(
+      { rootDir: repoRoot, text: `swap 100 ${unknownMint} to SOL max 50 bps`, mode: "live-quote" },
+      {
+        fetchFn: (input, init) => {
+          const url = String(input);
+          if (url.includes("/swap/v2/quote")) {
+            const parsed = new URL(url);
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({
+                  inputMint: parsed.searchParams.get("inputMint"),
+                  outputMint: parsed.searchParams.get("outputMint"),
+                  inAmount: parsed.searchParams.get("amount"),
+                  outAmount: "416724",
+                  otherAmountThreshold: "414641",
+                  slippageBps: 50,
+                  swapMode: "ExactIn",
+                  routePlan: [{ swapInfo: { label: "Raydium" } }],
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              ),
+            );
+          }
+          const body = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
+            readonly method?: string;
+          };
+          if (body.method === "getAccountInfo") {
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  result: {
+                    value: {
+                      owner: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                      data: { parsed: { type: "mint", info: { decimals: 5 } } },
+                    },
+                  },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              ),
+            );
+          }
+          return Promise.resolve(new Response("not found", { status: 404 }));
+        },
+      },
+    );
+    expect(unknownLive.parse.status).toBe("ready");
+    if (unknownLive.parse.status === "ready") {
+      expect(unknownLive.parse.intent.inputAmountAtomic).toBe("10000000");
+      expect(unknownLive.parse.intent.direction).toBe("mew1gq-to-sol");
+    }
+    expect(unknownLive.quotePreview?.minimumOutputAtomic).toBe("414641");
+
     const clarifyRes = await runJson(["quote", "swap .1"]);
     expect(clarifyRes.code).toBe(0);
     const clarifyData = clarifyRes.json.data as CliNlQuoteReport;

@@ -111,6 +111,7 @@ export {
   type LogoutResponseDto,
   type MarketDataSource,
   type MarketTokenSnapshot,
+  type NlSwapDirection,
   type NlSwapIntent,
   type NlSwapParseResult,
   type NlSwapPlanRequest,

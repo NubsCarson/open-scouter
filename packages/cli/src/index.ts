@@ -58,6 +58,7 @@ export {
   quoteCommand,
   runNlQuote,
   type CliNlQuoteReport,
+  type CliSimulationVerificationSummary,
   type QuoteCommandDeps,
 } from "./commands/quote.ts";
 export {

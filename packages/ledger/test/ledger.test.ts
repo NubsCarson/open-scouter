@@ -40,6 +40,7 @@ import {
 } from "@open-scouter/core";
 import {
   LiveJupiterClient,
+  LiveSolanaRpcClient,
   LocalChain,
   decodeBase64Strict,
   decodeCanonicalMessage,
@@ -1450,6 +1451,24 @@ describe('Durable SQLite swap ledger and loopback API T01-T08 (spec/ledger/index
         );
       },
     });
+    const liveRpc = new LiveSolanaRpcClient({
+      fetchImpl: () =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              result: {
+                value: {
+                  owner: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                  data: { parsed: { type: "mint", info: { decimals: 5 } } },
+                },
+              },
+            }),
+            { status: 200 },
+          ),
+        ),
+    });
     const market = makeMarketResearchHandle({
       fetchImpl: marketFetch,
       birdeyeApiKey: "",
@@ -1462,6 +1481,7 @@ describe('Durable SQLite swap ledger and loopback API T01-T08 (spec/ledger/index
       db,
       market,
       liveJupiter,
+      liveRpc,
       ports: {
         chain: chainHandle,
         custody: custody.handle,
@@ -1592,6 +1612,31 @@ describe('Durable SQLite swap ledger and loopback API T01-T08 (spec/ledger/index
       expect(bonkLiveQuoteBody.liveQuote?.routeLabels).toEqual(["Raydium CLMM"]);
       expect(bonkLiveQuoteBody.liveQuote?.minimumOutputAtomic).toBe("49750000000");
       expect(bonkLiveQuoteBody.liveQuote?.mainnetSendEnabled).toBe(false);
+
+      const unknownInputMint = "MEW1gQWJ3nEXg2qgERiKu7FAFj79PHvQVREQUzScPP5";
+      const unknownOfflineRes = await sendHttpRequest({
+        port: server.port,
+        method: "POST",
+        path: "/v1/swap-plans/nl",
+        token: ownerToken,
+        body: { text: `swap 10 ${unknownInputMint} to SOL`, mode: "offline-fixture" },
+      });
+      expect(unknownOfflineRes.status).toBe(200);
+      expect((unknownOfflineRes.json as NlSwapPlanResponse).parse.status).toBe("clarify");
+
+      const unknownLiveRes = await sendHttpRequest({
+        port: server.port,
+        method: "POST",
+        path: "/v1/swap-plans/nl",
+        token: ownerToken,
+        body: { text: `swap 10 ${unknownInputMint} to SOL`, mode: "live-quote" },
+      });
+      expect(unknownLiveRes.status).toBe(200);
+      const unknownLiveBody = unknownLiveRes.json as NlSwapPlanResponse;
+      expect(unknownLiveBody.parse.status).toBe("ready");
+      if (unknownLiveBody.parse.status === "ready") {
+        expect(unknownLiveBody.parse.intent.inputAmountAtomic).toBe("1000000");
+      }
 
       const nlPlanRes = await sendHttpRequest({
         port: server.port,

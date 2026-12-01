@@ -296,6 +296,7 @@ async function executeMcpTool(
       { rootDir: runtime.rootDir, text, mode: rawMode },
       {
         jupiterApiBase: runtime.env.OPEN_SCOUTER_JUPITER_API_BASE,
+        solanaRpcUrl: runtime.env.OPEN_SCOUTER_SOLANA_RPC_URL,
         fetchFn: runtime.fetchFn,
         nowIso: runtime.nowIso,
         ...runtime.quoteDeps,

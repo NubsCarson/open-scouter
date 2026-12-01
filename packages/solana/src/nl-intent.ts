@@ -2,9 +2,9 @@ import {
   USDC_MINT,
   WRAPPED_SOL_MINT,
   isWalletAddress,
+  type NlSwapDirection,
   type NlSwapIntent,
   type NlSwapParseResult,
-  type SwapDirectionName,
 } from "@open-scouter/core";
 import {
   defaultMainnetSendEnabled,
@@ -19,22 +19,52 @@ export interface KnownTokenInfo {
   readonly decimals: number;
 }
 
+export interface ResolvedTokenInfo {
+  readonly symbol: string;
+  readonly mint: string;
+  readonly decimals: number | null;
+}
+
+export const USDT_MINT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB" as const;
 export const BONK_MINT = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263" as const;
 export const JUP_MINT = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN" as const;
+export const RAY_MINT = "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R" as const;
+export const ORCA_MINT = "orcaEKTdK7LKz57vaAYr9QeNsVEPfiu6QeMU1kektZE" as const;
+export const WIF_MINT = "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm" as const;
+export const JITOSOL_MINT = "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn" as const;
+export const MSOL_MINT = "mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So" as const;
+export const BSOL_MINT = "bSo13r4TkiE4KumL71LsHTPpL2euBYLFx6h9HP3piy1" as const;
+export const PYTH_MINT = "HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3" as const;
 
 export const KNOWN_TOKEN_REGISTRY: Readonly<Record<string, KnownTokenInfo>> = {
   SOL: { symbol: "SOL", mint: WRAPPED_SOL_MINT, decimals: 9 },
   WSOL: { symbol: "SOL", mint: WRAPPED_SOL_MINT, decimals: 9 },
   USDC: { symbol: "USDC", mint: USDC_MINT, decimals: 6 },
+  USDT: { symbol: "USDT", mint: USDT_MINT, decimals: 6 },
   BONK: { symbol: "BONK", mint: BONK_MINT, decimals: 5 },
   JUP: { symbol: "JUP", mint: JUP_MINT, decimals: 6 },
+  RAY: { symbol: "RAY", mint: RAY_MINT, decimals: 6 },
+  ORCA: { symbol: "ORCA", mint: ORCA_MINT, decimals: 6 },
+  WIF: { symbol: "WIF", mint: WIF_MINT, decimals: 6 },
+  JITOSOL: { symbol: "JitoSOL", mint: JITOSOL_MINT, decimals: 9 },
+  MSOL: { symbol: "mSOL", mint: MSOL_MINT, decimals: 9 },
+  BSOL: { symbol: "bSOL", mint: BSOL_MINT, decimals: 9 },
+  PYTH: { symbol: "PYTH", mint: PYTH_MINT, decimals: 6 },
 };
 
 const MINT_TO_TOKEN: Readonly<Record<string, KnownTokenInfo>> = {
   [WRAPPED_SOL_MINT]: KNOWN_TOKEN_REGISTRY.SOL,
   [USDC_MINT]: KNOWN_TOKEN_REGISTRY.USDC,
+  [USDT_MINT]: KNOWN_TOKEN_REGISTRY.USDT,
   [BONK_MINT]: KNOWN_TOKEN_REGISTRY.BONK,
   [JUP_MINT]: KNOWN_TOKEN_REGISTRY.JUP,
+  [RAY_MINT]: KNOWN_TOKEN_REGISTRY.RAY,
+  [ORCA_MINT]: KNOWN_TOKEN_REGISTRY.ORCA,
+  [WIF_MINT]: KNOWN_TOKEN_REGISTRY.WIF,
+  [JITOSOL_MINT]: KNOWN_TOKEN_REGISTRY.JITOSOL,
+  [MSOL_MINT]: KNOWN_TOKEN_REGISTRY.MSOL,
+  [BSOL_MINT]: KNOWN_TOKEN_REGISTRY.BSOL,
+  [PYTH_MINT]: KNOWN_TOKEN_REGISTRY.PYTH,
 };
 
 const DEFAULT_SLIPPAGE_BPS = 50;
@@ -42,9 +72,17 @@ const AMOUNT_RE = /^-?(?:\d+(?:\.\d*)?|\.\d+)$/;
 
 export interface ParseNlSwapOptions {
   readonly mainnetSendEnabled?: boolean;
+  readonly tokenDecimals?: Readonly<Record<string, number>>;
 }
 
-export function resolveTokenMint(raw: string): KnownTokenInfo | null {
+function isValidMintDecimals(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 18;
+}
+
+export function resolveTokenMint(
+  raw: string,
+  tokenDecimals?: Readonly<Record<string, number>>,
+): ResolvedTokenInfo | null {
   const cleaned = raw.trim().replace(/^[$@]+/, "");
   if (cleaned.length === 0) return null;
   const upper = cleaned.toUpperCase();
@@ -53,7 +91,12 @@ export function resolveTokenMint(raw: string): KnownTokenInfo | null {
   const byKnownMint = MINT_TO_TOKEN[cleaned];
   if (byKnownMint) return byKnownMint;
   if (isWalletAddress(cleaned)) {
-    return { symbol: cleaned.slice(0, 6), mint: cleaned, decimals: 6 };
+    const override = tokenDecimals?.[cleaned];
+    return {
+      symbol: cleaned.slice(0, 6),
+      mint: cleaned,
+      decimals: isValidMintDecimals(override) ? override : null,
+    };
   }
   return null;
 }
@@ -246,10 +289,24 @@ function extractSwapShape(cleaned: string): ParsedShape | ClarifyShape {
   };
 }
 
-function deriveDirection(inputMint: string, outputMint: string): SwapDirectionName {
-  if (inputMint === WRAPPED_SOL_MINT) return "sol-to-usdc";
-  if (outputMint === WRAPPED_SOL_MINT) return "usdc-to-sol";
-  return "sol-to-usdc";
+export function extractUnknownInputMint(text: string): string | null {
+  const normalized = text.trim().replace(/\s+/g, " ");
+  const { remaining } = extractSlippageClause(normalized);
+  const shape = extractSwapShape(remaining);
+  if (shape.kind !== "parsed") return null;
+  const resolved = resolveTokenMint(shape.fromRaw);
+  if (!resolved || resolved.decimals !== null) return null;
+  return resolved.mint;
+}
+
+function deriveDirection(fromToken: ResolvedTokenInfo, toToken: ResolvedTokenInfo): NlSwapDirection {
+  if (fromToken.mint === WRAPPED_SOL_MINT && toToken.mint === USDC_MINT) {
+    return "sol-to-usdc";
+  }
+  if (fromToken.mint === USDC_MINT && toToken.mint === WRAPPED_SOL_MINT) {
+    return "usdc-to-sol";
+  }
+  return `${fromToken.symbol.toLowerCase()}-to-${toToken.symbol.toLowerCase()}`;
 }
 
 export function parseNlSwapIntent(
@@ -289,12 +346,12 @@ export function parseNlSwapIntent(
     return { status: "rejected", reason: shape.question };
   }
 
-  const fromToken = resolveTokenMint(shape.fromRaw);
+  const fromToken = resolveTokenMint(shape.fromRaw, options.tokenDecimals);
   if (!fromToken) {
     qualifyNlSwapIntent(false, false, 1, slippageBps, false);
     return { status: "rejected", reason: `Unsupported input token: ${shape.fromRaw}` };
   }
-  const toToken = resolveTokenMint(shape.toRaw);
+  const toToken = resolveTokenMint(shape.toRaw, options.tokenDecimals);
   if (!toToken) {
     qualifyNlSwapIntent(false, false, 1, slippageBps, false);
     return { status: "rejected", reason: `Unsupported output token: ${shape.toRaw}` };
@@ -302,6 +359,14 @@ export function parseNlSwapIntent(
   if (fromToken.mint === toToken.mint) {
     qualifyNlSwapIntent(false, false, 1, slippageBps, false);
     return { status: "rejected", reason: "Input and output tokens must be different" };
+  }
+  if (fromToken.decimals === null) {
+    qualifyNlSwapIntent(true, false, 0, slippageBps, false);
+    return {
+      status: "clarify",
+      question: `Unknown decimals for input mint ${fromToken.mint}; use --mode live-quote to resolve onchain mint decimals or pass tokenDecimals explicitly.`,
+      missingFields: ["inputMintDecimals"],
+    };
   }
 
   const atomic = parseDecimalToAtomic(shape.amountText, fromToken.decimals);
@@ -328,7 +393,7 @@ export function parseNlSwapIntent(
     (fromToken.mint === USDC_MINT && toToken.mint === WRAPPED_SOL_MINT);
 
   const intent: NlSwapIntent = {
-    direction: deriveDirection(fromToken.mint, toToken.mint),
+    direction: deriveDirection(fromToken, toToken),
     inputMint: fromToken.mint,
     outputMint: toToken.mint,
     inputAmountAtomic: atomic.toString(),

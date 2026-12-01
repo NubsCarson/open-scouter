@@ -1,12 +1,15 @@
 import {
   SolanaPolicyError,
+  TOKEN_2022_PROGRAM,
   TOKEN_PROGRAM,
+  isWalletAddress,
   type WalletAddress,
 } from "@open-scouter/core";
 import { isMainnetSendEnabled, type FetchLike } from "./live-jupiter.ts";
 
 export const DEFAULT_SOLANA_RPC_URL = "https://api.mainnet-beta.solana.com";
-const DEFAULT_TIMEOUT_MS = 8_000;
+const DEFAULT_TIMEOUT_MS = 10_000;
+const MAX_MULTIPLE_ACCOUNTS_BATCH = 100;
 
 export interface LiveSolanaRpcOptions {
   readonly rpcUrl?: string;
@@ -34,6 +37,18 @@ export interface RpcSimulationResult {
   readonly unitsConsumed: number | null;
 }
 
+export interface RpcAccountInfo {
+  readonly pubkey: string;
+  readonly lamports: bigint;
+  readonly owner: string;
+  readonly executable: boolean;
+  readonly dataBase64: string;
+}
+
+export interface RpcSimulationWithAccountsResult extends RpcSimulationResult {
+  readonly accounts: Readonly<Record<string, RpcAccountInfo | null>>;
+}
+
 export interface RpcSplTokenBalance {
   readonly mint: string;
   readonly amountAtomic: string;
@@ -41,9 +56,49 @@ export interface RpcSplTokenBalance {
   readonly uiAmount: string;
 }
 
+interface RawBase64AccountValue {
+  readonly lamports?: number;
+  readonly owner?: string;
+  readonly executable?: boolean;
+  readonly data?: readonly [string, string] | string;
+}
+
 interface JsonRpcResponse {
   readonly result?: unknown;
   readonly error?: { readonly code?: number; readonly message?: string };
+}
+
+function parseRawBase64Account(
+  pubkey: string,
+  value: RawBase64AccountValue | null | undefined,
+): RpcAccountInfo | null {
+  if (!value) return null;
+  if (
+    typeof value.lamports !== "number" ||
+    !Number.isInteger(value.lamports) ||
+    value.lamports < 0 ||
+    typeof value.owner !== "string" ||
+    value.owner.length === 0
+  ) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: `Malformed Solana RPC account snapshot for ${pubkey}`,
+    });
+  }
+  const dataBase64 = Array.isArray(value.data)
+    ? typeof value.data[0] === "string"
+      ? value.data[0]
+      : ""
+    : typeof value.data === "string"
+      ? value.data
+      : "";
+  return {
+    pubkey,
+    lamports: BigInt(value.lamports),
+    owner: value.owner,
+    executable: Boolean(value.executable),
+    dataBase64,
+  };
 }
 
 export class LiveSolanaRpcClient {
@@ -127,6 +182,83 @@ export class LiveSolanaRpcClient {
     return height;
   }
 
+  async getMintDecimals(mint: string): Promise<number> {
+    if (!isWalletAddress(mint)) {
+      throw new SolanaPolicyError({
+        code: "invalid_route",
+        message: `Invalid Solana mint address: ${mint}`,
+      });
+    }
+    const raw = await this.rpcCall<{
+      value?: {
+        owner?: string;
+        data?: {
+          parsed?: {
+            type?: string;
+            info?: {
+              decimals?: number;
+            };
+          };
+        };
+      } | null;
+    }>("getAccountInfo", [mint, { encoding: "jsonParsed", commitment: "confirmed" }]);
+    const value = raw?.value;
+    if (!value) {
+      throw new SolanaPolicyError({
+        code: "invalid_route",
+        message: `Solana mint account not found: ${mint}`,
+      });
+    }
+    if (value.owner !== TOKEN_PROGRAM && value.owner !== TOKEN_2022_PROGRAM) {
+      throw new SolanaPolicyError({
+        code: "invalid_route",
+        message: `Account ${mint} is owned by ${value.owner ?? "unknown"}, not SPL Token or Token-2022`,
+      });
+    }
+    const parsed = value.data?.parsed;
+    const decimals = parsed?.info?.decimals;
+    if (
+      parsed?.type !== "mint" ||
+      typeof decimals !== "number" ||
+      !Number.isInteger(decimals) ||
+      decimals < 0 ||
+      decimals > 18
+    ) {
+      throw new SolanaPolicyError({
+        code: "invalid_route",
+        message: `Account ${mint} is not a valid SPL mint with readable decimals`,
+      });
+    }
+    return decimals;
+  }
+
+  async getMultipleAccounts(
+    addresses: readonly string[],
+  ): Promise<Readonly<Record<string, RpcAccountInfo | null>>> {
+    const result: Record<string, RpcAccountInfo | null> = {};
+    if (addresses.length === 0) return result;
+    for (let offset = 0; offset < addresses.length; offset += MAX_MULTIPLE_ACCOUNTS_BATCH) {
+      const batch = addresses.slice(offset, offset + MAX_MULTIPLE_ACCOUNTS_BATCH);
+      const raw = await this.rpcCall<{ value?: readonly (RawBase64AccountValue | null)[] }>(
+        "getMultipleAccounts",
+        [batch, { encoding: "base64", commitment: "confirmed" }],
+      );
+      const values = raw?.value;
+      if (!values || !Array.isArray(values) || values.length !== batch.length) {
+        throw new SolanaPolicyError({
+          code: "simulation_failed",
+          message: "Malformed getMultipleAccounts RPC response",
+        });
+      }
+      const typedValues: readonly (RawBase64AccountValue | null)[] = values;
+      for (let i = 0; i < batch.length; i += 1) {
+        const pubkey = batch[i];
+        result[pubkey] = parseRawBase64Account(pubkey, typedValues[i]);
+      }
+    }
+    return result;
+  }
+
   async getSignatureStatuses(
     signatures: readonly string[],
   ): Promise<readonly (RpcSignatureStatus | null)[]> {
@@ -171,10 +303,68 @@ export class LiveSolanaRpcClient {
     };
   }
 
+  async simulateTransactionWithAccounts(
+    wireBase64: string,
+    accountAddresses: readonly string[],
+  ): Promise<RpcSimulationWithAccountsResult> {
+    const raw = await this.rpcCall<{
+      value?: {
+        err?: unknown;
+        logs?: string[] | null;
+        unitsConsumed?: number | null;
+        accounts?: readonly (RawBase64AccountValue | null)[] | null;
+      };
+    }>("simulateTransaction", [
+      wireBase64,
+      {
+        encoding: "base64",
+        sigVerify: false,
+        replaceRecentBlockhash: true,
+        commitment: "processed",
+        accounts: {
+          encoding: "base64",
+          addresses: [...accountAddresses],
+        },
+      },
+    ]);
+    if (!raw?.value) {
+      throw new SolanaPolicyError({
+        code: "simulation_failed",
+        message: "Malformed simulateTransaction RPC response",
+      });
+    }
+    const accounts: Record<string, RpcAccountInfo | null> = {};
+    const rawAccounts = raw.value.accounts;
+    if (rawAccounts && Array.isArray(rawAccounts)) {
+      const typedAccounts: readonly (RawBase64AccountValue | null)[] = rawAccounts;
+      if (typedAccounts.length !== accountAddresses.length) {
+        throw new SolanaPolicyError({
+          code: "simulation_failed",
+          message: "Simulated accounts length mismatch in simulateTransaction RPC response",
+        });
+      }
+      for (let i = 0; i < accountAddresses.length; i += 1) {
+        const pubkey = accountAddresses[i];
+        accounts[pubkey] = parseRawBase64Account(pubkey, typedAccounts[i]);
+      }
+    } else if ((raw.value.err ?? null) === null && accountAddresses.length > 0) {
+      throw new SolanaPolicyError({
+        code: "simulation_failed",
+        message: "simulateTransaction did not return post-simulation account states",
+      });
+    }
+    return {
+      err: raw.value.err ?? null,
+      logs: Array.isArray(raw.value.logs) ? raw.value.logs : [],
+      unitsConsumed: typeof raw.value.unitsConsumed === "number" ? raw.value.unitsConsumed : null,
+      accounts,
+    };
+  }
+
   async getBalance(wallet: WalletAddress): Promise<bigint> {
     const raw = await this.rpcCall<{ value?: number }>("getBalance", [
       wallet,
-      { commitment: "finalized" },
+      { commitment: "confirmed" },
     ]);
     if (typeof raw?.value !== "number" || !Number.isInteger(raw.value) || raw.value < 0) {
       throw new SolanaPolicyError({
@@ -209,7 +399,7 @@ export class LiveSolanaRpcClient {
     }>("getTokenAccountsByOwner", [
       wallet,
       { programId },
-      { encoding: "jsonParsed", commitment: "finalized" },
+      { encoding: "jsonParsed", commitment: "confirmed" },
     ]);
     if (!Array.isArray(raw?.value)) {
       return [];
@@ -232,6 +422,42 @@ export class LiveSolanaRpcClient {
       }
     }
     return balances;
+  }
+
+  async getAllTokenAccountsByOwner(wallet: WalletAddress): Promise<readonly RpcAccountInfo[]> {
+    const [splAccounts, token2022Accounts] = await Promise.all([
+      this.getRawTokenAccountsByProgram(wallet, TOKEN_PROGRAM),
+      this.getRawTokenAccountsByProgram(wallet, TOKEN_2022_PROGRAM),
+    ]);
+    return [...splAccounts, ...token2022Accounts];
+  }
+
+  private async getRawTokenAccountsByProgram(
+    wallet: WalletAddress,
+    programId: string,
+  ): Promise<readonly RpcAccountInfo[]> {
+    const raw = await this.rpcCall<{
+      value?: Array<{
+        pubkey?: string;
+        account?: RawBase64AccountValue;
+      }>;
+    }>("getTokenAccountsByOwner", [
+      wallet,
+      { programId },
+      { encoding: "base64", commitment: "confirmed" },
+    ]);
+    if (!Array.isArray(raw?.value)) {
+      return [];
+    }
+    const accounts: RpcAccountInfo[] = [];
+    for (const item of raw.value) {
+      if (typeof item.pubkey !== "string" || !item.account) continue;
+      const parsed = parseRawBase64Account(item.pubkey, item.account);
+      if (parsed) {
+        accounts.push(parsed);
+      }
+    }
+    return accounts;
   }
 
   async sendTransaction(wireBase64: string): Promise<string> {

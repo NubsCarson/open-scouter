@@ -391,6 +391,7 @@ describe('Solana route verification and LiteSVM offline chain (spec/solana/index
     const bonkToJup = parseNlSwapIntent("swap 1000 BONK to JUP max 25 bps");
     expect(bonkToJup.status).toBe("ready");
     if (bonkToJup.status === "ready") {
+      expect(bonkToJup.intent.direction).toBe("bonk-to-jup");
       expect(bonkToJup.intent.inputMint).toBe(BONK_MINT);
       expect(bonkToJup.intent.outputMint).toBe(JUP_MINT);
       expect(bonkToJup.intent.inputAmountAtomic).toBe("100000000");
@@ -401,9 +402,11 @@ describe('Solana route verification and LiteSVM offline chain (spec/solana/index
     const rawMintSwap = parseNlSwapIntent(`swap 1 SOL to ${rawMint} 0.5%`);
     expect(rawMintSwap.status).toBe("ready");
     if (rawMintSwap.status === "ready") {
+      expect(rawMintSwap.intent.direction).toBe(`sol-to-${rawMint.slice(0, 6).toLowerCase()}`);
       expect(rawMintSwap.intent.outputMint).toBe(rawMint);
       expect(rawMintSwap.intent.slippageBps).toBe(50);
     }
+    expect(parseNlSwapIntent(`swap 10 ${rawMint} to SOL`).status).toBe("clarify");
 
     for (const ambiguous of [".1", "swap sol", "swap 0.1", "buy 1 SOL", ""]) {
       const res = parseNlSwapIntent(ambiguous);

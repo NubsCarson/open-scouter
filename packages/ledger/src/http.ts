@@ -36,7 +36,12 @@ import {
   type SwapIntentDto,
   type WalletAddress,
 } from "@open-scouter/core";
-import { parseNlSwapIntent, type LiveJupiterClient } from "@open-scouter/solana";
+import {
+  extractUnknownInputMint,
+  parseNlSwapIntent,
+  type LiveJupiterClient,
+  type LiveSolanaRpcClient,
+} from "@open-scouter/solana";
 import { Cause, Effect, Exit } from "effect";
 import { randomRequestId, timingSafeStringEqual } from "./ledger-ops.ts";
 import { renderOpenScouterSkillMarkdown } from "./skill.ts";
@@ -63,6 +68,7 @@ export interface LoopbackHttpPorts {
   readonly auth: AuthHandle;
   readonly market?: MarketResearchHandle;
   readonly liveJupiter?: LiveJupiterClient;
+  readonly liveRpc?: LiveSolanaRpcClient;
 }
 
 export interface LoopbackHttpOptions {
@@ -73,6 +79,7 @@ export interface LoopbackHttpOptions {
   readonly staticDir?: string;
   readonly market?: MarketResearchHandle;
   readonly liveJupiter?: LiveJupiterClient;
+  readonly liveRpc?: LiveSolanaRpcClient;
   readonly ports?: LoopbackHttpPorts;
   readonly portsFactory?: (boundOrigin: string) => Promise<LoopbackHttpPorts> | LoopbackHttpPorts;
 }
@@ -99,6 +106,7 @@ interface RouteContext {
   readonly staticDir: string | undefined;
   readonly market: MarketResearchHandle | undefined;
   readonly liveJupiter: LiveJupiterClient | undefined;
+  readonly liveRpc: LiveSolanaRpcClient | undefined;
   readonly ports: LoopbackHttpPorts;
 }
 
@@ -760,7 +768,7 @@ async function resolveOwnerOrPairedBridgeWallet(
 }
 
 async function handleResearchAndNlRoutes(ctx: RouteContext): Promise<boolean> {
-  const { method, pathname, parsedUrl, payload, res, market, liveJupiter, ports } = ctx;
+  const { method, pathname, parsedUrl, payload, res, market, liveJupiter, liveRpc, ports } = ctx;
   const { custody, ledger, auth } = ports;
 
   if (method === "GET" && pathname === "/v1/market/token") {
@@ -835,7 +843,20 @@ async function handleResearchAndNlRoutes(ctx: RouteContext): Promise<boolean> {
     if (modeRaw !== "offline-fixture" && modeRaw !== "live-quote") {
       throw new HttpRejection(400, "invalid_request", "Mode must be offline-fixture or live-quote");
     }
-    const parse = parseNlSwapIntent(payload.text);
+    let tokenDecimals: Record<string, number> | undefined;
+    if (modeRaw === "live-quote") {
+      const unknownInputMint = extractUnknownInputMint(payload.text);
+      if (unknownInputMint && liveRpc) {
+        try {
+          const decimals = await liveRpc.getMintDecimals(unknownInputMint);
+          tokenDecimals = { [unknownInputMint]: decimals };
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "Failed to resolve mint decimals";
+          throw new HttpRejection(422, "ineligible_transaction", message);
+        }
+      }
+    }
+    const parse = parseNlSwapIntent(payload.text, { tokenDecimals });
     if (parse.status !== "ready") {
       const response: NlSwapPlanResponse = { parse, mode: modeRaw };
       sendJson(res, 200, response);
@@ -992,6 +1013,7 @@ export async function createLoopbackHttpServer(
           staticDir: options.staticDir,
           market: options.market ?? resolvedPorts.market,
           liveJupiter: options.liveJupiter ?? resolvedPorts.liveJupiter,
+          liveRpc: options.liveRpc ?? resolvedPorts.liveRpc,
           ports: resolvedPorts,
         });
       } catch (error) {

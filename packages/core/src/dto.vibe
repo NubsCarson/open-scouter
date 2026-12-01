@@ -242,9 +242,10 @@ export interface LogoutResponseDto {
 }
 
 export type SwapVenueName = "jupiter-orca-whirlpool" | "jupiter-v2-general"
+export type NlSwapDirection = SwapDirectionName | `${string}-to-${string}`
 
 export interface NlSwapIntent {
-  readonly direction: SwapDirectionName
+  readonly direction: NlSwapDirection
   readonly inputMint: string
   readonly outputMint: string
   readonly inputAmountAtomic: string

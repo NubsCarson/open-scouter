@@ -23,11 +23,28 @@ import {
   type WalletAddress,
 } from "@open-scouter/core";
 import {
+  AccountRole,
   address,
+  appendTransactionMessageInstructions,
+  blockhash,
+  compileTransactionMessage,
+  compressTransactionMessageUsingAddressLookupTables,
+  createTransactionMessage,
   getAddressDecoder,
   getAddressEncoder,
+  getBase58Decoder,
+  getCompiledTransactionMessageEncoder,
+  getTransactionEncoder,
+  setTransactionMessageFeePayer,
+  setTransactionMessageLifetimeUsingBlockhash,
+  type Address,
+  type AddressesByLookupTableAddress,
   type CompiledTransactionMessage,
+  type Instruction,
+  type Transaction,
 } from "@solana/kit";
+import { findAssociatedTokenPda } from "@solana-program/token";
+import type { LiveQuotePreviewDto } from "@open-scouter/core";
 import {
   decodeBase64Strict,
   decodeCanonicalMessage,
@@ -35,7 +52,13 @@ import {
   normalizedSolanaMessageDigest,
   sha256Hex,
   type FixtureBuild,
+  type FixtureInstruction,
 } from "./jupiter.ts";
+import type {
+  RpcAccountInfo,
+  RpcLatestBlockhash,
+  RpcSimulationWithAccountsResult,
+} from "./live-rpc.ts";
 
 export const DEFAULT_MAX_SWAP_FEE_LAMPORTS = 5_000_000n;
 export const DEFAULT_MAX_RENT_LOCKED_LAMPORTS = 5_000_000n;
@@ -976,4 +999,408 @@ export function mintGeneralGovernedSolanaSigningGrant(
     decodedSlippageBps: proof.slippageBps,
     verificationTier: "general-jupiter-sim" as const,
   });
+}
+
+export interface CompiledGeneralV0Transaction {
+  readonly messageBytes: Uint8Array;
+  readonly unsignedWireBytes: Uint8Array;
+  readonly unsignedWireBase64: string;
+  readonly lookupTables: ReadonlyMap<string, readonly string[]>;
+  readonly resolvedAccounts: readonly string[];
+  readonly recentBlockhash: string;
+}
+
+export interface GeneralJupiterBuildClient {
+  getGeneralBuild(params: {
+    readonly inputMint: string;
+    readonly outputMint: string;
+    readonly amountAtomic: string;
+    readonly slippageBps: number;
+    readonly taker: string;
+  }): Promise<{
+    readonly build: FixtureBuild;
+    readonly decoded: DecodedGeneralBuildQuote;
+    readonly preview: LiveQuotePreviewDto;
+    readonly verificationTier: "general-jupiter-sim";
+  }>;
+}
+
+export interface GeneralSolanaSimulationRpcClient {
+  getLatestBlockhash(): Promise<RpcLatestBlockhash>;
+  getBalance(wallet: WalletAddress): Promise<bigint>;
+  getAllTokenAccountsByOwner(wallet: WalletAddress): Promise<readonly RpcAccountInfo[]>;
+  simulateTransactionWithAccounts(
+    wireBase64: string,
+    accountAddresses: readonly string[],
+  ): Promise<RpcSimulationWithAccountsResult>;
+}
+
+export interface VerifyLiveGeneralJupiterSwapParams {
+  readonly jupiter: GeneralJupiterBuildClient;
+  readonly rpc: GeneralSolanaSimulationRpcClient;
+  readonly taker: WalletAddress;
+  readonly inputMint: string;
+  readonly outputMint: string;
+  readonly amountAtomic: string;
+  readonly slippageBps: number;
+  readonly maxFeeLamports?: bigint;
+  readonly maxRentLockedLamports?: bigint;
+  readonly tenantId?: TenantId;
+  readonly agentId?: AgentId;
+  readonly chainId?: string;
+}
+
+export interface LiveGeneralSwapVerificationResult {
+  readonly buildResult: {
+    readonly build: FixtureBuild;
+    readonly decoded: DecodedGeneralBuildQuote;
+    readonly preview: LiveQuotePreviewDto;
+    readonly verificationTier: "general-jupiter-sim";
+  };
+  readonly compiled: CompiledGeneralV0Transaction;
+  readonly inspection: GeneralSwapMessageInspection;
+  readonly simulationProof: GeneralSwapSimulationProof;
+  readonly grant: GeneralGovernedSolanaSigningGrant;
+  readonly unitsConsumed: number | null;
+  readonly logs: readonly string[];
+  readonly watchedAccountsCount: number;
+  readonly mainnetSendEnabled: false;
+}
+
+const MAX_SIMULATION_WATCHED_ACCOUNTS = 128;
+
+function instructionRole(isSigner: boolean, isWritable: boolean): AccountRole {
+  if (isSigner && isWritable) return AccountRole.WRITABLE_SIGNER;
+  if (isSigner) return AccountRole.READONLY_SIGNER;
+  if (isWritable) return AccountRole.WRITABLE;
+  return AccountRole.READONLY;
+}
+
+function toKitInstruction(raw: FixtureInstruction): Instruction {
+  if (!isWalletAddress(raw.programId)) {
+    throw new SolanaPolicyError({
+      code: "invalid_route",
+      message: `Invalid program address in Jupiter build instruction: ${raw.programId}`,
+    });
+  }
+  return {
+    programAddress: address(raw.programId),
+    accounts: raw.accounts.map((meta) => {
+      if (!isWalletAddress(meta.pubkey)) {
+        throw new SolanaPolicyError({
+          code: "invalid_route",
+          message: `Invalid account address in Jupiter build instruction: ${meta.pubkey}`,
+        });
+      }
+      return {
+        address: address(meta.pubkey),
+        role: instructionRole(meta.isSigner, meta.isWritable),
+      };
+    }),
+    data: decodeBase64Strict(raw.data),
+  };
+}
+
+export function decodeBuildBlockhash(build: FixtureBuild): string | null {
+  const raw = build.blockhashWithMetadata?.blockhash;
+  if (typeof raw === "string" && isWalletAddress(raw)) {
+    return raw;
+  }
+  if (Array.isArray(raw) && raw.length === 32) {
+    const bytes = new Uint8Array(32);
+    for (let i = 0; i < 32; i += 1) {
+      const value: unknown = raw[i];
+      if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 255) {
+        return null;
+      }
+      bytes[i] = value;
+    }
+    const decoded = getBase58Decoder().decode(bytes);
+    return isWalletAddress(decoded) ? decoded : null;
+  }
+  return null;
+}
+
+export function buildUnsignedV0TransactionWire(
+  messageBytes: Uint8Array,
+  payer: WalletAddress,
+): Uint8Array {
+  if (!isWalletAddress(payer)) {
+    throw new SolanaPolicyError({
+      code: "invalid_transaction",
+      message: "Invalid fee payer address for unsigned v0 wire transaction",
+    });
+  }
+  const unsignedTx = {
+    messageBytes,
+    signatures: {
+      [address(payer)]: new Uint8Array(64),
+    },
+  } as unknown as Transaction;
+  return new Uint8Array(getTransactionEncoder().encode(unsignedTx));
+}
+
+export function compileJupiterBuildToV0Message(
+  build: FixtureBuild,
+  payer: WalletAddress,
+  recentBlockhash: string,
+): CompiledGeneralV0Transaction {
+  if (!isWalletAddress(payer)) {
+    throw new SolanaPolicyError({
+      code: "invalid_transaction",
+      message: "Invalid payer wallet address",
+    });
+  }
+  if (!isWalletAddress(recentBlockhash)) {
+    throw new SolanaPolicyError({
+      code: "invalid_transaction",
+      message: "Invalid recent blockhash for v0 transaction compilation",
+    });
+  }
+  if (build.tipInstruction || (build.otherInstructions && build.otherInstructions.length > 0)) {
+    throw new SolanaPolicyError({
+      code: "invalid_route",
+      message: "Jupiter v2 build contains unsupported extra or tip instructions",
+    });
+  }
+
+  const rawInstructions: FixtureInstruction[] = [
+    ...(build.computeBudgetInstructions ?? []),
+    ...(build.setupInstructions ?? []),
+    build.swapInstruction,
+    ...(build.cleanupInstruction ? [build.cleanupInstruction] : []),
+  ];
+  const instructions = rawInstructions.map(toKitInstruction);
+
+  const lookupTables = new Map<string, readonly string[]>();
+  const lookupTableAddresses: Record<Address, Address[]> = {};
+  for (const [tableAddr, entries] of Object.entries(build.addressesByLookupTableAddress ?? {})) {
+    if (!isWalletAddress(tableAddr)) {
+      throw new SolanaPolicyError({
+        code: "invalid_route",
+        message: `Invalid lookup table address ${tableAddr} in Jupiter build`,
+      });
+    }
+    const addrList: Address[] = [];
+    for (const entry of entries) {
+      if (!isWalletAddress(entry)) {
+        throw new SolanaPolicyError({
+          code: "invalid_route",
+          message: `Invalid lookup table entry ${entry} in Jupiter build`,
+        });
+      }
+      addrList.push(address(entry));
+    }
+    lookupTables.set(tableAddr, [...entries]);
+    lookupTableAddresses[address(tableAddr)] = addrList;
+  }
+
+  const baseMessage = setTransactionMessageLifetimeUsingBlockhash(
+    {
+      blockhash: blockhash(recentBlockhash),
+      lastValidBlockHeight: BigInt(build.blockhashWithMetadata?.lastValidBlockHeight ?? 0),
+    },
+    setTransactionMessageFeePayer(
+      address(payer),
+      appendTransactionMessageInstructions(instructions, createTransactionMessage({ version: 0 })),
+    ),
+  );
+  const compressed = compressTransactionMessageUsingAddressLookupTables(
+    baseMessage,
+    lookupTableAddresses as AddressesByLookupTableAddress,
+  );
+  const compiled = compileTransactionMessage(compressed);
+  const messageBytes = new Uint8Array(getCompiledTransactionMessageEncoder().encode(compiled));
+  const unsignedWireBytes = buildUnsignedV0TransactionWire(messageBytes, payer);
+  const unsignedWireBase64 = Buffer.from(unsignedWireBytes).toString("base64");
+  const resolvedAccounts = resolveGeneralMessageAccounts(compiled, lookupTables);
+
+  return {
+    messageBytes,
+    unsignedWireBytes,
+    unsignedWireBase64,
+    lookupTables,
+    resolvedAccounts,
+    recentBlockhash,
+  };
+}
+
+async function deriveAtaForProgram(
+  wallet: string,
+  mint: string,
+  tokenProgram: string,
+): Promise<string> {
+  const [pda] = await findAssociatedTokenPda({
+    owner: address(wallet),
+    tokenProgram: address(tokenProgram),
+    mint: address(mint),
+  });
+  return String(pda);
+}
+
+function collectSetupCreatedAtas(build: FixtureBuild): readonly string[] {
+  const targets: string[] = [];
+  for (const ix of build.setupInstructions ?? []) {
+    if (ix.programId === ATA_PROGRAM && ix.accounts.length >= 2) {
+      const candidate = ix.accounts[1]?.pubkey;
+      if (candidate && isWalletAddress(candidate)) {
+        targets.push(candidate);
+      }
+    }
+  }
+  return targets;
+}
+
+function selectWatchedSimulationAddresses(params: {
+  readonly taker: WalletAddress;
+  readonly resolvedAccounts: readonly string[];
+  readonly ownerTokenAccounts: readonly RpcAccountInfo[];
+  readonly candidateAtas: readonly string[];
+}): readonly string[] {
+  const resolvedSet = new Set(params.resolvedAccounts);
+  const watched: string[] = [];
+  const seen = new Set<string>();
+  const add = (pubkey: string): void => {
+    if (seen.has(pubkey) || watched.length >= MAX_SIMULATION_WATCHED_ACCOUNTS) return;
+    seen.add(pubkey);
+    watched.push(pubkey);
+  };
+
+  add(params.taker);
+  for (const acct of params.ownerTokenAccounts) {
+    if (resolvedSet.has(acct.pubkey)) {
+      add(acct.pubkey);
+    }
+  }
+  for (const ata of params.candidateAtas) {
+    add(ata);
+  }
+  for (const acct of params.ownerTokenAccounts) {
+    add(acct.pubkey);
+  }
+  return watched;
+}
+
+export async function verifyLiveGeneralJupiterSwap(
+  params: VerifyLiveGeneralJupiterSwapParams,
+): Promise<LiveGeneralSwapVerificationResult> {
+  const buildResult = await params.jupiter.getGeneralBuild({
+    inputMint: params.inputMint,
+    outputMint: params.outputMint,
+    amountAtomic: params.amountAtomic,
+    slippageBps: params.slippageBps,
+    taker: params.taker,
+  });
+
+  const blockhashFromBuild = decodeBuildBlockhash(buildResult.build);
+  const recentBlockhash = blockhashFromBuild ?? (await params.rpc.getLatestBlockhash()).blockhash;
+  const compiled = compileJupiterBuildToV0Message(buildResult.build, params.taker, recentBlockhash);
+
+  const inspection = inspectGeneralSwapMessage({
+    messageBytes: compiled.messageBytes,
+    lookupTables: compiled.lookupTables,
+    expectedOwner: params.taker,
+  });
+
+  const [ownerPreLamports, ownerTokenAccounts, derivedAtas] = await Promise.all([
+    params.rpc.getBalance(params.taker),
+    params.rpc.getAllTokenAccountsByOwner(params.taker),
+    Promise.all([
+      deriveAtaForProgram(params.taker, params.inputMint, TOKEN_PROGRAM),
+      deriveAtaForProgram(params.taker, params.inputMint, TOKEN_2022_PROGRAM),
+      deriveAtaForProgram(params.taker, params.outputMint, TOKEN_PROGRAM),
+      deriveAtaForProgram(params.taker, params.outputMint, TOKEN_2022_PROGRAM),
+      deriveAtaForProgram(params.taker, WRAPPED_SOL_MINT, TOKEN_PROGRAM),
+      deriveAtaForProgram(params.taker, WRAPPED_SOL_MINT, TOKEN_2022_PROGRAM),
+    ]),
+  ]);
+
+  const candidateAtas = [...derivedAtas, ...collectSetupCreatedAtas(buildResult.build)];
+  const watchedAddresses = selectWatchedSimulationAddresses({
+    taker: params.taker,
+    resolvedAccounts: compiled.resolvedAccounts,
+    ownerTokenAccounts,
+    candidateAtas,
+  });
+
+  const sim = await params.rpc.simulateTransactionWithAccounts(
+    compiled.unsignedWireBase64,
+    watchedAddresses,
+  );
+  if (sim.err !== null) {
+    const tailLogs = sim.logs.slice(-4).join(" | ");
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: `Solana RPC simulation failed: ${JSON.stringify(sim.err)}${tailLogs ? ` (${tailLogs})` : ""}`,
+    });
+  }
+
+  const preAccounts: Record<string, SimulationAccountEntry> = {
+    [params.taker]: {
+      pubkey: params.taker,
+      lamports: ownerPreLamports,
+      owner: SYSTEM_PROGRAM,
+    },
+  };
+  for (const acct of ownerTokenAccounts) {
+    preAccounts[acct.pubkey] = {
+      pubkey: acct.pubkey,
+      lamports: acct.lamports,
+      owner: acct.owner,
+      data: acct.dataBase64,
+    };
+  }
+
+  const watchedSet = new Set(watchedAddresses);
+  const postAccounts: Record<string, SimulationAccountEntry> = {};
+  for (const [pubkey, preEntry] of Object.entries(preAccounts)) {
+    if (!watchedSet.has(pubkey)) {
+      postAccounts[pubkey] = preEntry;
+    }
+  }
+  for (const pubkey of watchedAddresses) {
+    const postInfo = sim.accounts[pubkey];
+    if (!postInfo) continue;
+    postAccounts[pubkey] = {
+      pubkey,
+      lamports: postInfo.lamports,
+      owner: postInfo.owner,
+      ...(postInfo.dataBase64.length > 0 ? { data: postInfo.dataBase64 } : {}),
+    };
+  }
+
+  const expected: GeneralSwapExpectedDeltas = {
+    owner: params.taker,
+    inputMint: params.inputMint,
+    outputMint: params.outputMint,
+    maxInputAmountAtomic: buildResult.decoded.inputAmount,
+    quotedOutputAtomic: buildResult.decoded.quotedOutput,
+    slippageBps: buildResult.decoded.slippageBps,
+    maxFeeLamports: params.maxFeeLamports,
+    maxRentLockedLamports: params.maxRentLockedLamports,
+  };
+
+  const simulationProof = verifyGeneralSwapSimulationDeltas(preAccounts, postAccounts, expected);
+  const grant = mintGeneralGovernedSolanaSigningGrant({
+    messageBytes: compiled.messageBytes,
+    lookupTables: compiled.lookupTables,
+    preAccounts,
+    postAccounts,
+    expected,
+    tenantId: params.tenantId,
+    agentId: params.agentId,
+    chainId: params.chainId,
+  });
+
+  return {
+    buildResult,
+    compiled,
+    inspection,
+    simulationProof,
+    grant,
+    unitsConsumed: sim.unitsConsumed,
+    logs: sim.logs,
+    watchedAccountsCount: watchedAddresses.length,
+    mainnetSendEnabled: false,
+  };
 }

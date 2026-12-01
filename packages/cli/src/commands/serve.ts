@@ -202,6 +202,7 @@ export async function startComposedStack(
       staticDir: staticDir ?? undefined,
       market,
       liveJupiter,
+      liveRpc,
       portsFactory: async (boundOrigin) => {
         const createdAuth = await Effect.runPromise(
           createAuthHandle({
@@ -221,6 +222,7 @@ export async function startComposedStack(
           auth: createdAuth,
           market,
           liveJupiter,
+          liveRpc,
         };
       },
     });

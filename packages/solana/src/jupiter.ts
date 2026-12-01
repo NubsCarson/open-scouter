@@ -90,6 +90,11 @@ export interface FixtureRoutePlanEntry {
   };
 }
 
+export interface FixtureBlockhashWithMetadata {
+  readonly blockhash: readonly number[] | string;
+  readonly lastValidBlockHeight?: number;
+}
+
 export interface FixtureBuild {
   readonly taker: string;
   readonly inputMint: string;
@@ -100,10 +105,14 @@ export interface FixtureBuild {
   readonly swapMode: string;
   readonly slippageBps: number;
   readonly routePlan: readonly FixtureRoutePlanEntry[];
+  readonly computeBudgetInstructions?: readonly FixtureInstruction[];
+  readonly setupInstructions?: readonly FixtureInstruction[];
   readonly swapInstruction: FixtureInstruction;
+  readonly cleanupInstruction?: FixtureInstruction | null;
   readonly tipInstruction?: unknown;
   readonly otherInstructions?: readonly unknown[];
   readonly addressesByLookupTableAddress: Readonly<Record<string, readonly string[]>>;
+  readonly blockhashWithMetadata?: FixtureBlockhashWithMetadata;
 }
 
 export interface SnapshotAccountEntry {

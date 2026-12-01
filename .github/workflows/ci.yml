@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build, Typecheck, Lint & Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js 26
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build workspace
+        run: pnpm build
+
+      - name: Typecheck workspace
+        run: pnpm -r typecheck
+
+      - name: Lint workspace
+        run: pnpm lint
+
+      - name: Run unit and airgap verification tests
+        run: |
+          if [ -f fixtures/JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4.elf.gz ] && [ -f fixtures/whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc.elf.gz ]; then
+            pnpm -r test
+          else
+            pnpm --filter @open-scouter/auth --filter @open-scouter/custody --filter @open-scouter/agent --filter @open-scouter/web test
+            pnpm --filter @open-scouter/solana exec vitest run test/jupiter-general.test.ts
+            pnpm --filter @open-scouter/cli exec vitest run test/cli.test.ts -t "market command|quote command|mcp command"
+          fi

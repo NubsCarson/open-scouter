@@ -1,0 +1,647 @@
+import {
+  CustodyError,
+  CustodyPort,
+  LedgerError,
+  LedgerPort,
+  MAX_SEND_ATTEMPTS,
+  PLAN_TTL_SECONDS,
+  POLICY_VERSION,
+  SolanaChainPort,
+  isIdempotencyKey,
+  isMessageDigest,
+  parseActionId,
+  type ActionId,
+  type ActionStateName,
+  type BridgeEventRequestDto,
+  type BridgeEventResponseDto,
+  type CustodyHandle,
+  type IdempotencyKey,
+  type LedgerHandle,
+  type MessageDigest,
+  type PlanId,
+  type SolanaChainHandle,
+  type SwapActionDto,
+  type SwapIntentDto,
+  type SwapPlanReviewDto,
+  type WalletAddress,
+} from "@open-scouter/core"
+import {
+  mintGovernedSolanaSigningGrant,
+  parseNlSwapIntent,
+  sha256Hex,
+  unpackSignedTransaction,
+  unpackSignedTransactionBase64,
+} from "@open-scouter/solana"
+import * as LedgerSpec from "../gen/ledger.effect.vibe"
+import {
+  bytesEqual,
+  chatScopeKey,
+  encodeBase64,
+  epochNowSeconds,
+  isExactFixtureIntent,
+  parseChatCommand,
+  randomActionId,
+  randomPlanId,
+  timingSafeStringEqual,
+  type ChainJournalAdapter,
+} from "./ledger-ops.ts"
+import {
+  formatActionDto,
+  formatUtcTimestamp,
+  type LedgerDatabase,
+  type StoredActionWithPlanRow,
+} from "./store.ts"
+
+export interface LedgerServiceOptions {
+  readonly db: LedgerDatabase
+  readonly journal: ChainJournalAdapter
+  readonly nowSeconds?: () => number
+  readonly policyVersion?: string
+}
+
+interface LedgerRuntimeContext {
+  readonly chain: SolanaChainHandle
+  readonly custody: CustodyHandle
+  readonly db: LedgerDatabase
+  readonly journal: ChainJournalAdapter
+  readonly nowSeconds: () => number
+  readonly activePolicyVersion: string
+  readonly approvalLock: Semaphore.Semaphore
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function parseStoredReview(raw: string): SwapPlanReviewDto!LedgerError {
+  return Effect.try({
+    try: () => JSON.parse(raw) as SwapPlanReviewDto,
+    catch: () => new LedgerError({ code: "unavailable", message: "Corrupted plan review payload" }),
+  })
+}
+
+effect function reconcileActionEffect(
+  ctx: LedgerRuntimeContext,
+  wallet: WalletAddress,
+  actionId: ActionId,
+): SwapActionDto!LedgerError {
+  const { chain, db, journal, nowSeconds } = ctx
+  const action = try Effect.try({
+    try: () => db.getActionWithPlan(wallet, actionId),
+    catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
+  })
+  if (action === null) {
+    throw new LedgerError({ code: "not_found", message: "Action not found" })
+  }
+  const review = try parseStoredReview(action.review)
+  let nextState: ActionStateName = action.state
+  let nextReceipt: string | null = action.receipt
+  let updatedAt = action.updated_at
+
+  const observed =
+    Effect.try(() => journal.getTransactionOutcome(action.signature)) catch () => "journal_error" as const
+
+  if (observed === "journal_error") {
+    if (nextState === "signed") {
+      nextState = "unknown"
+    }
+  } else if (observed === "success" || observed === "failed") {
+    nextState = observed === "success" ? "finalized" : "failed"
+    if (nextReceipt === null) {
+      const fetched = Effect.try(() => journal.getReceiptMetadata(action.signature)) catch () => null
+      if (fetched !== null) {
+        nextReceipt = fetched
+      }
+    }
+  } else if (nextState === "signed" || nextState === "unknown") {
+    const height = review.last_valid_block_height
+    const blockhash = review.recent_blockhash
+    const journalHealthy = Effect.try(() => !journal.isJournalUnavailable()) catch () => false
+    const finalized = Effect.try(() => journal.finalizedHeight()) catch () => 0
+    const currentBlockhash = try chain.latestBlockhash()
+    const inVm = try chain.hasTransaction(action.signature)
+    if (
+      journalHealthy &&
+      Number.isInteger(height) &&
+      finalized > height &&
+      blockhash !== currentBlockhash &&
+      !inVm
+    ) {
+      nextState = "expired_unlanded"
+    }
+  }
+
+  if (nextState !== action.state || nextReceipt !== action.receipt) {
+    updatedAt = try sync(() => nowSeconds())
+    try Effect.try({
+      try: () => db.updateActionState(actionId, nextState, nextReceipt, updatedAt),
+      catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
+    })
+  }
+
+  const finalRow: StoredActionWithPlanRow = {
+    ...action,
+    state: nextState,
+    receipt: nextReceipt,
+    updated_at: updatedAt,
+  }
+  return try Effect.try({
+    try: () => formatActionDto(finalRow),
+    catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
+  })
+}
+
+effect function createPlanEffect(
+  ctx: LedgerRuntimeContext,
+  wallet: WalletAddress,
+  requestKey: IdempotencyKey,
+  intent: SwapIntentDto,
+  signer: WalletAddress,
+): SwapPlanReviewDto!LedgerError {
+  const { chain, db, journal, nowSeconds, activePolicyVersion } = ctx
+  const expected: SwapIntentDto = {
+    input_asset: chain.inputMint,
+    output_asset: chain.outputMint,
+    input_amount: chain.quote.inputAmount.toString(),
+    slippage_bps: chain.quote.slippageBps,
+  }
+  const intentMatches = Effect.try(() => isExactFixtureIntent(intent, expected)) catch () => false
+  if (!isIdempotencyKey(requestKey) || !intentMatches) {
+    throw new LedgerError({
+      code: "ineligible_transaction",
+      message: "The offline fixture supports only its captured pair, size and slippage",
+    })
+  }
+  const existing = try Effect.try({
+    try: () => db.findPlanReviewByRequestKey(wallet, requestKey),
+    catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
+  })
+  if (existing !== null) {
+    if (existing.signer !== signer) {
+      throw new LedgerError({
+        code: "conflict",
+        message: "Plan key already binds another signer",
+      })
+    }
+    return existing
+  }
+  const compiled =
+    chain.compileAndSimulate(signer) catch effect (error) => {
+      throw new LedgerError({ code: "ineligible_transaction", message: error.message })
+    }
+  const planId = try Effect.try({
+    try: () => randomPlanId(),
+    catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
+  })
+  const now = try sync(() => nowSeconds())
+  const expiry = now + PLAN_TTL_SECONDS
+  const height = try Effect.try({
+    try: () => journal.finalizedHeight(),
+    catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
+  })
+  const messageBase64 = try Effect.try({
+    try: () => encodeBase64(compiled.messageBytes),
+    catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
+  })
+  const expiresIso = try Effect.try({
+    try: () => formatUtcTimestamp(expiry),
+    catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
+  })
+  const review: SwapPlanReviewDto = {
+    ...expected,
+    plan_id: planId,
+    wallet,
+    network: "offline-fixture",
+    venue: "Jupiter / Orca Whirlpools",
+    expected_output: compiled.simulation.output,
+    quoted_output: chain.quote.quotedOutput.toString(),
+    minimum_output: chain.quote.minimumOutput.toString(),
+    fee_lamports: compiled.simulation.fee_lamports,
+    fee_breakdown: compiled.simulation.fee_breakdown,
+    expires_at: expiresIso,
+    recent_blockhash: compiled.recentBlockhash,
+    last_valid_block_height: height,
+    message_bytes: messageBase64,
+    message_sha256: compiled.messageSha256,
+    policy_version: activePolicyVersion,
+    simulation: compiled.simulation,
+    signer,
+    custody: "steward",
+  }
+  try Effect.try({
+    try: () =>
+      db.insertPlan({
+        id: planId,
+        wallet,
+        requestKey,
+        expiresAt: expiry,
+        message: compiled.messageBytes,
+        review,
+      }),
+    catch: (error) => new LedgerError({ code: "conflict", message: errorMessage(error) }),
+  })
+  return review
+}
+
+effect function approveStewardPlanEffect(
+  ctx: LedgerRuntimeContext,
+  wallet: WalletAddress,
+  planId: PlanId,
+  requestKey: IdempotencyKey,
+  messageSha256: MessageDigest,
+): SwapActionDto!(LedgerError | CustodyError) {
+  const { chain, custody, db, journal, nowSeconds, activePolicyVersion } = ctx
+  if (!isIdempotencyKey(requestKey)) {
+    throw new LedgerError({ code: "ineligible_transaction", message: "Expected a nonempty submission key" })
+  }
+  if (!isMessageDigest(messageSha256)) {
+    throw new LedgerError({
+      code: "ineligible_transaction",
+      message: "Approval does not match this managed review",
+    })
+  }
+  const plan = try Effect.try({
+    try: () => db.findPlanById(wallet, planId),
+    catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
+  })
+  if (plan === null) {
+    throw new LedgerError({ code: "not_found", message: "Plan not found" })
+  }
+  const review = try parseStoredReview(plan.review)
+  const actualDigest = try Effect.try({
+    try: () => sha256Hex(plan.message),
+    catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
+  })
+  const digestMatches = Effect.try(() => timingSafeStringEqual(actualDigest, messageSha256)) catch () => false
+  if (review.custody !== "steward" || !digestMatches) {
+    throw new LedgerError({
+      code: "ineligible_transaction",
+      message: "Approval does not match this managed review",
+    })
+  }
+
+  const existingByKey = try Effect.try({
+    try: () => db.findActionByRequestKey(wallet, requestKey),
+    catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
+  })
+  const existingByPlan = try Effect.try({
+    try: () => db.findActionByPlanId(planId),
+    catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
+  })
+
+  if (existingByKey !== null && existingByKey.plan_id !== planId) {
+    throw new LedgerError({
+      code: "conflict",
+      message: "Submission key was already used for a different action",
+    })
+  }
+  if (existingByPlan !== null && existingByPlan.request_key !== requestKey) {
+    throw new LedgerError({
+      code: "conflict",
+      message: "Plan already has an admitted transaction. Retry its original submission.",
+    })
+  }
+
+  let actionId: ActionId
+  let signedWireBytes: Uint8Array
+  let txRecentBlockhash: string
+
+  if (existingByPlan !== null) {
+    actionId = existingByPlan.id
+    signedWireBytes = existingByPlan.signed
+    const decodedExisting = try Effect.try({
+      try: () => unpackSignedTransaction(signedWireBytes),
+      catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
+    })
+    txRecentBlockhash = decodedExisting.recentBlockhash
+  } else {
+    const now = try sync(() => nowSeconds())
+    if (plan.expires_at <= now) {
+      throw new LedgerError({
+        code: "conflict",
+        message: "Plan expired. Request a fresh review.",
+      })
+    }
+    if (review.policy_version !== activePolicyVersion) {
+      throw new LedgerError({
+        code: "conflict",
+        message: "Plan was reviewed under an older policy",
+      })
+    }
+    chain.simulateMessage(plan.message) catch effect (error) => {
+      throw new LedgerError({ code: "ineligible_transaction", message: error.message })
+    }
+    const grant = try tryPromise({
+      try: () =>
+        mintGovernedSolanaSigningGrant({
+          messageBytes: plan.message,
+          lookupTables: journal.lookupTables,
+        }),
+      catch: (error) =>
+        new LedgerError({ code: "ineligible_transaction", message: errorMessage(error) }),
+    })
+    if (grant.signer !== review.signer) {
+      throw new LedgerError({
+        code: "ineligible_transaction",
+        message: "Decoded transaction signer differs from reviewed Steward signer",
+      })
+    }
+    const signOutcome = try custody.signApprovedMessage(wallet, plan.message, grant)
+    const signedBase64 = try effect {
+      return match (signOutcome) {
+        when { kind: "signed_raw", let signedTransactionBase64 }: signedTransactionBase64;
+        when { kind: "policy_rejected" }:
+          throw new CustodyError({
+            code: "policy_rejected",
+            message: "Steward policy rejected swap signing request",
+          });
+        when { kind: "pending_approval" }:
+          throw new CustodyError({
+            code: "policy_rejected",
+            message: "Steward signing requires manual approval",
+          });
+      }
+    }
+    const unpacked = try Effect.try({
+      try: () => unpackSignedTransactionBase64(signedBase64),
+      catch: (error) =>
+        new LedgerError({ code: "ineligible_transaction", message: errorMessage(error) }),
+    })
+    const sameMessage = Effect.try(() => bytesEqual(unpacked.messageBytes, plan.message)) catch () => false
+    if (!sameMessage || unpacked.signer !== review.signer) {
+      throw new LedgerError({
+        code: "ineligible_transaction",
+        message: "Signed message differs from the reviewed plan",
+      })
+    }
+    const dupSig = try Effect.try({
+      try: () => db.hasActionSignature(unpacked.signatureBase58),
+      catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
+    })
+    if (dupSig) {
+      throw new LedgerError({
+        code: "conflict",
+        message: "That signed transaction is already associated with another plan",
+      })
+    }
+    actionId = try Effect.try({
+      try: () => randomActionId(),
+      catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
+    })
+    signedWireBytes = unpacked.rawBytes
+    txRecentBlockhash = unpacked.recentBlockhash
+    try Effect.try({
+      try: () =>
+        db.insertSignedAction({
+          id: actionId,
+          planId,
+          wallet,
+          requestKey,
+          signature: unpacked.signatureBase58,
+          signed: signedWireBytes,
+          now,
+        }),
+      catch: (error) => new LedgerError({ code: "conflict", message: errorMessage(error) }),
+    })
+  }
+
+  const current = try reconcileActionEffect(ctx, wallet, actionId)
+  if (current.state !== "signed" && current.state !== "unknown") {
+    return current
+  }
+  const broadcastNow = try sync(() => nowSeconds())
+  const latestBh = try chain.latestBlockhash()
+  if (plan.expires_at <= broadcastNow || txRecentBlockhash !== latestBh) {
+    return current
+  }
+  const claimed = try Effect.try({
+    try: () => db.claimBroadcastAttempt(actionId, broadcastNow, MAX_SEND_ATTEMPTS),
+    catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
+  })
+  if (claimed) {
+    try exit(chain.broadcastSignedTransaction(signedWireBytes, review.signer))
+  }
+  return try reconcileActionEffect(ctx, wallet, actionId)
+}
+
+effect function handleChatEventEffect(
+  ctx: LedgerRuntimeContext,
+  wallet: WalletAddress,
+  event: BridgeEventRequestDto,
+): BridgeEventResponseDto!(LedgerError | CustodyError) {
+  const { chain, custody, db } = ctx
+  if (
+    (event.channel !== "telegram" && event.channel !== "imessage") ||
+    event.conversation.length === 0 ||
+    event.conversation.length > 128 ||
+    event.event_id.length === 0 ||
+    event.event_id.length > 128 ||
+    event.text.length === 0 ||
+    event.text.length > 128
+  ) {
+    throw new LedgerError({ code: "ineligible_transaction", message: "Invalid synthetic chat event" })
+  }
+  const prior = try Effect.try({
+    try: () => db.getChatEvent(wallet, event.channel, event.conversation, event.event_id),
+    catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
+  })
+  if (prior !== null) {
+    if (prior.prompt !== event.text) {
+      throw new LedgerError({
+        code: "conflict",
+        message: "Synthetic event ID was already used for another message",
+      })
+    }
+    return try Effect.try({
+      try: () => JSON.parse(prior.response) as BridgeEventResponseDto,
+      catch: () => new LedgerError({ code: "unavailable", message: "Corrupted chat event response" }),
+    })
+  }
+  const selection = Effect.try(() => parseChatCommand(event.text)) catch () => ({ kind: "help" as const })
+  let reply: BridgeEventResponseDto
+  if (selection.kind === "quote") {
+    if (selection.nlText !== null) {
+      const parsed = try Effect.try({
+        try: () => parseNlSwapIntent(selection.nlText ?? ""),
+        catch: (error) => new LedgerError({ code: "ineligible_transaction", message: errorMessage(error) }),
+      })
+      if (parsed.status === "clarify") {
+        reply = { text: parsed.question }
+      } else if (parsed.status === "rejected") {
+        reply = { text: parsed.reason }
+      } else {
+        const intent: SwapIntentDto = {
+          input_asset: parsed.intent.inputMint,
+          output_asset: parsed.intent.outputMint,
+          input_amount: parsed.intent.inputAmountAtomic,
+          slippage_bps: parsed.intent.slippageBps,
+        }
+        const key = try Effect.try({
+          try: () => chatScopeKey(wallet, event.channel, event.conversation, event.event_id),
+          catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
+        })
+        const stewardSummary = try custody.provision(wallet)
+        const plan = try createPlanEffect(ctx, wallet, key, intent, stewardSummary.signer)
+        reply = {
+          text: "Quote prepared. Review the exact amounts in the wallet view.",
+          plan_id: plan.plan_id,
+        }
+      }
+    } else {
+      const intent: SwapIntentDto = {
+        input_asset: chain.inputMint,
+        output_asset: chain.outputMint,
+        input_amount: chain.quote.inputAmount.toString(),
+        slippage_bps: chain.quote.slippageBps,
+      }
+      const key = try Effect.try({
+        try: () => chatScopeKey(wallet, event.channel, event.conversation, event.event_id),
+        catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
+      })
+      const stewardSummary = try custody.provision(wallet)
+      const plan = try createPlanEffect(ctx, wallet, key, intent, stewardSummary.signer)
+      reply = {
+        text: "Quote prepared. Review the exact amounts in the wallet view.",
+        plan_id: plan.plan_id,
+      }
+    }
+  } else if (selection.kind === "status") {
+    const parsedId = parseActionId(selection.actionId)
+    if (!parsedId) {
+      throw new LedgerError({ code: "not_found", message: "Action not found" })
+    }
+    const action = try reconcileActionEffect(ctx, wallet, parsedId)
+    reply = {
+      text: `Local swap state: ${action.state}.`,
+      action_id: action.action_id,
+    }
+  } else {
+    reply = {
+      text: "Use /quote to prepare the local fixture or /status followed by an action ID. Transaction approval happens in the wallet view.",
+    }
+  }
+  try Effect.try({
+    try: () =>
+      db.insertChatEvent(wallet, event.channel, event.conversation, event.event_id, event.text, reply),
+    catch: (error) => new LedgerError({ code: "conflict", message: errorMessage(error) }),
+  })
+  return reply
+}
+
+export function makeLedgerHandle(
+  chain: SolanaChainHandle,
+  custody: CustodyHandle,
+  options: LedgerServiceOptions,
+): LedgerHandle {
+  const ctx: LedgerRuntimeContext = {
+    chain,
+    custody,
+    db: options.db,
+    journal: options.journal,
+    nowSeconds: options.nowSeconds ?? epochNowSeconds,
+    activePolicyVersion: options.policyVersion ?? POLICY_VERSION,
+    approvalLock: Semaphore.makeUnsafe(1),
+  }
+  return {
+    createPlan(wallet, requestKey, intent, signer) {
+      return createPlanEffect(ctx, wallet, requestKey, intent, signer)
+    },
+    effect getPlan(wallet, planId) {
+      const plan = try Effect.try({
+        try: () => ctx.db.findPlanById(wallet, planId),
+        catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
+      })
+      if (plan === null) {
+        throw new LedgerError({ code: "not_found", message: "Plan not found" })
+      }
+      return try parseStoredReview(plan.review)
+    },
+    approveStewardPlan(wallet, planId, requestKey, messageSha256) {
+      return ctx.approvalLock.withPermits(1)(
+        approveStewardPlanEffect(ctx, wallet, planId, requestKey, messageSha256),
+      )
+    },
+    getAction(wallet, actionId) {
+      return reconcileActionEffect(ctx, wallet, actionId)
+    },
+    effect listHistory(wallet, cursor, limit = 50) {
+      const ids = try Effect.try({
+        try: () => ctx.db.listActionIds(wallet, cursor, limit),
+        catch: (error) => {
+          const msg = errorMessage(error)
+          return new LedgerError({
+            code: msg.includes("cursor not found") ? "not_found" : "unavailable",
+            message: msg,
+          })
+        },
+      })
+      const results: SwapActionDto[] = []
+      for (const id of ids) {
+        results.push(try reconcileActionEffect(ctx, wallet, id))
+      }
+      return results
+    },
+    handleChatEvent(wallet, event) {
+      return handleChatEventEffect(ctx, wallet, event)
+    },
+  }
+}
+
+export function ledgerLive(options: LedgerServiceOptions) {
+  return Layer.effect(
+    LedgerPort,
+    effect {
+      const chain = try SolanaChainPort
+      const custody = try CustodyPort
+      return makeLedgerHandle(chain, custody, options)
+    },
+  )
+}
+
+export interface DurableLedgerMachineSession {
+  dispatch(event: LedgerSpec.Event, by: Parameters<typeof LedgerSpec.step>[2]): ("accepted" | "refused")!!
+  receive(raw: unknown, by: unknown): ("accepted" | "refused")!!
+  observe(): LedgerSpec.LedgerState!!
+}
+
+export effect function makeSqliteLedgerMachineSession(
+  db: LedgerDatabase,
+  key: string,
+): DurableLedgerMachineSession!! {
+  effect function load(): LedgerSpec.LedgerState!LedgerSpec.NotAState {
+    const raw = try sync(() => db.loadMachineState(key))
+    if (raw === null) {
+      return LedgerSpec.initial
+    }
+    const parsedJson = try Effect.try({
+      try: () => JSON.parse(raw) as unknown,
+      catch: () => new LedgerSpec.NotAState({ input: raw }),
+    })
+    return try LedgerSpec.decodeState(parsedJson)
+  }
+  effect function keep(next: LedgerSpec.LedgerState): void!! {
+    try sync(() => db.saveMachineState(key, JSON.stringify(next)))
+  }
+  const machine = try orDie(LedgerSpec.machineOver(load, keep))
+  return {
+    effect dispatch(event: LedgerSpec.Event, by: Parameters<typeof LedgerSpec.step>[2]) {
+      return match (try exit(machine.send(event, by))) {
+        when Exit.Success: "accepted";
+        when Exit.Failure: "refused";
+      }
+    },
+    effect receive(raw: unknown, by: unknown) {
+      return match (try exit(LedgerSpec.decodeSender(by))) {
+        when Exit.Failure: "refused";
+        when Exit.Success(let actor):
+          match (try exit(machine.receive(raw, actor))) {
+            when Exit.Success: "accepted";
+            when Exit.Failure: "refused";
+          };
+      }
+    },
+    effect observe() {
+      return try machine.get()
+    },
+  }
+}

@@ -1,0 +1,199 @@
+{
+  "version": 1,
+  "specs": {
+    "spec/agent/index.md": {
+      "@document": [
+        "2dfab6fb781e"
+      ],
+      "## Story: Isolate agent secrets, enforce sender authorization, and require receipts for memory writes": [
+        "9bce9c45b5d5"
+      ],
+      "Story: Isolate agent secrets, enforce sender authorization, and require receipts for memory writes / Agent actors, secrets, effects, and model visibility": [
+        "c9e4cbc73f4f",
+        "f760187e139d"
+      ],
+      "Story: Isolate agent secrets, enforce sender authorization, and require receipts for memory writes / Bounded turn lifecycle, sender authorization, receipt gating, and crash recovery": [
+        "e3b0c44298fc",
+        "294852226b35",
+        "1b281c6ca535"
+      ],
+      "Story: Isolate agent secrets, enforce sender authorization, and require receipts for memory writes / Agent invariants, step rules, and witnesses": [
+        "e3b0c44298fc",
+        "f9f59a116ef5",
+        "f7031e243299"
+      ]
+    },
+    "spec/auth/index.md": {
+      "@document": [
+        "2f272999dec7"
+      ]
+    },
+    "spec/core/index.md": {
+      "@document": [
+        "21e1e853aa9f"
+      ],
+      "## Story: Share one verified trading and custody vocabulary": [
+        "d440445ac0c1"
+      ],
+      "Story: Share one verified trading and custody vocabulary / Actors, assets, directions, and Steward-only custody are closed enumerations": [
+        "f01cda6f487c",
+        "b4391970905b"
+      ]
+    },
+    "spec/auth/login.md": {
+      "@document": [
+        "b45a621cc45d"
+      ],
+      "## Story: Confirm browser sign-in in Telegram and enforce permanent session revocation": [
+        "34982924a61a"
+      ],
+      "Story: Confirm browser sign-in in Telegram and enforce permanent session revocation / Login secrets, lifecycle states, and public projection": [
+        "e6f1f17fa59a",
+        "b46fe378006d"
+      ],
+      "Story: Confirm browser sign-in in Telegram and enforce permanent session revocation / Login issuance, confirmation, exchange, revocation, and account status transitions": [
+        "e3b0c44298fc",
+        "a7d7ae79b9c5",
+        "42da095c8d5d"
+      ],
+      "Story: Confirm browser sign-in in Telegram and enforce permanent session revocation / Login invariants, revocation proofs, and witnesses": [
+        "e3b0c44298fc",
+        "1bbc469ef6ff",
+        "42da095c8d5d"
+      ]
+    },
+    "spec/auth/pairing.md": {
+      "@document": [
+        "e69530021bfb"
+      ],
+      "## Story: Pair one private Telegram chat per bot with replay protection": [
+        "2ba0edde661e"
+      ],
+      "Story: Pair one private Telegram chat per bot with replay protection / Pairing secrets, public view, and state": [
+        "a174cc6316c8",
+        "96defc4034f5"
+      ],
+      "Story: Pair one private Telegram chat per bot with replay protection / Pairing code issuance, consumption, and DM admission transitions": [
+        "95e6dff18300",
+        "529e833e5437",
+        "e41ceafc706a"
+      ],
+      "Story: Pair one private Telegram chat per bot with replay protection / Pairing invariants and replay-fence proofs": [
+        "e3b0c44298fc",
+        "3bf0556c36ec",
+        "5f42bc9a45be"
+      ]
+    },
+    "spec/custody/index.md": {
+      "@document": [
+        "3b739bd11ad6"
+      ],
+      "## Story: Isolate custody secrets and provision a Steward-only wallet": [
+        "028618ee0a0d"
+      ],
+      "Story: Isolate custody secrets and provision a Steward-only wallet / Custody secrets, public projection, and initial vault state": [
+        "754cdbc877fd",
+        "265be19a5d6a",
+        "6981ad8dc7c8"
+      ],
+      "Story: Isolate custody secrets and provision a Steward-only wallet / Steward fail-closed 3-way policy evaluation": [
+        "7865a16b8958",
+        "0d7bea1c2981",
+        "9228dd5836a0"
+      ],
+      "## Story: Restrict provisioning, policy writes, freeze, and signing to the authenticated owner": [
+        "1e39ae047f66"
+      ],
+      "Story: Restrict provisioning, policy writes, freeze, and signing to the authenticated owner / Authenticated Steward transitions": [
+        "5eb7a819110a",
+        "f762e8229c18",
+        "dacba8d33dee"
+      ],
+      "Story: Restrict provisioning, policy writes, freeze, and signing to the authenticated owner / Custody invariants, step guarantees, and reachability witnesses": [
+        "e3b0c44298fc",
+        "1a3c288c0e59",
+        "1f56a9353d5a"
+      ]
+    },
+    "spec/index.md": {
+      "@document": [
+        "42dd6e49a417"
+      ]
+    },
+    "spec/ledger/index.md": {
+      "@document": [
+        "3514ee3808f0"
+      ],
+      "## Story: Persist signed transactions before broadcast and enforce Steward-only approval": [
+        "524942967d3a"
+      ],
+      "Story: Persist signed transactions before broadcast and enforce Steward-only approval / Ledger state and constants": [
+        "72684aaf977b",
+        "a8d04346eefa",
+        "6981ad8dc7c8"
+      ],
+      "Story: Persist signed transactions before broadcast and enforce Steward-only approval / Plan creation, Steward approval, broadcast attempts, and settlement transitions": [
+        "be976d4f864c",
+        "7c5f2d4340e4",
+        "fb3f62428acb"
+      ],
+      "Story: Persist signed transactions before broadcast and enforce Steward-only approval / Ledger safety invariants, step properties, and witnesses": [
+        "e3b0c44298fc",
+        "1b999b17238c",
+        "201eaae4fb55"
+      ]
+    },
+    "spec/solana/index.md": {
+      "@document": [
+        "381d0cb3bc6a"
+      ],
+      "## Story: Qualify only verified Jupiter route_v2 Orca Whirlpool swaps": [
+        "a676dd81eb4c"
+      ],
+      "Story: Qualify only verified Jupiter route_v2 Orca Whirlpool swaps / Route qualification vocabulary and ceiling minimum output": [
+        "3d6ad3878552",
+        "ae83066088fa",
+        "6981ad8dc7c8"
+      ],
+      "Story: Qualify only verified Jupiter route_v2 Orca Whirlpool swaps / Pure qualification laws hold for all inputs": [
+        "a25501f0640b",
+        "3bb98fafd8ae",
+        "4815f7d1c96c"
+      ],
+      "Story: Qualify only verified Jupiter route_v2 Orca Whirlpool swaps / Natural-language swap intent qualification": [
+        "afe443828afb",
+        "8f168ca65cff"
+      ],
+      "## Story: Gate local fixture verification on SHA-256 program provenance": [
+        "166b91d0d1e1"
+      ],
+      "Story: Gate local fixture verification on SHA-256 program provenance / Provenance gate state machine": [
+        "4da69fa5fb78",
+        "fffd738a5a58",
+        "4815f7d1c96c"
+      ]
+    },
+    "spec/web/index.md": {
+      "@document": [
+        "a41143a072ec"
+      ],
+      "## Story: Connect an agent and enforce human-airgap Steward checkpoints in one quiet surface": [
+        "518d77b4695d"
+      ],
+      "Story: Connect an agent and enforce human-airgap Steward checkpoints in one quiet surface / Contextual surfaces and transitions": [
+        "e3b0c44298fc",
+        "fc5a886f9d17",
+        "6981ad8dc7c8"
+      ],
+      "Story: Connect an agent and enforce human-airgap Steward checkpoints in one quiet surface / Airgap invariants and journeys": [
+        "e3b0c44298fc",
+        "2637c84e8ca4",
+        "239065a04182"
+      ]
+    }
+  },
+  "contracts": {
+    "packages/solana/src/jupiter-pure.ts": "2f041b7f2abf"
+  },
+  "unproved": {}
+}

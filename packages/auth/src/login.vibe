@@ -1,0 +1,720 @@
+import {
+  AuthError,
+  AuthPort,
+  DEFAULT_BROWSER_IDENTITY_NAMESPACE,
+  type AccountInfoDto,
+  type AuthHandle,
+  type ChallengeResponseDto,
+  type CoreSpec,
+  type LoginBeginResponseDto,
+  type LoginExchangeResponseDto,
+  type SessionCreateResponseDto,
+  type TelegramUserId,
+  type WalletAddress,
+} from "@open-scouter/core"
+import * as LoginSpec from "../gen/auth__login.effect.vibe"
+import { isValidSolanaPubkey } from "./base58.ts"
+import {
+  createLocalHmacSessionSigner,
+  formatWalletChallengeMessage,
+  generateChallengeNonce,
+  generateConfirmationCode,
+  generateOpaqueSecret,
+  generateWalletSessionToken,
+  sha256Hex,
+  validateBrowserIdentityNamespace,
+  verifySolanaEd25519Signature,
+  type SessionSigner,
+} from "./crypto.ts"
+import { isLoopbackOrigin } from "./http-guard.ts"
+import type { AccountPortalOperations } from "./http-portal.ts"
+import { createPairingService } from "./pairing.vibe"
+import type { AuthStore, LocalOrganizationRecord, LocalUserRecord } from "./store.ts"
+
+const POSITIVE_INT_RE = /^[1-9][0-9]*$/
+const OPAQUE_SECRET_RE = /^[A-Za-z0-9_-]{43}$/
+const CHALLENGE_TTL_SECONDS = 90
+const WALLET_SESSION_TTL_SECONDS = LoginSpec.sessionTtlSeconds
+const LOGIN_LINK_TTL_MS = LoginSpec.loginLinkTtlSeconds * 1000
+const BROWSER_SESSION_TTL_MS = LoginSpec.sessionTtlSeconds * 1000
+
+function isOpaqueSecret(value: string): boolean {
+  return OPAQUE_SECRET_RE.test(value)
+}
+
+export type SendLoginApprovalFn = (
+  telegramId: string,
+  code: string,
+  approvalToken: string,
+) => Promise<void> | void
+
+export interface AccountResolver {
+  resolveUser(userId: string): Promise<LocalUserRecord | null> | (LocalUserRecord | null)
+  resolveOrganization(
+    organizationId: string,
+  ): Promise<LocalOrganizationRecord | null> | (LocalOrganizationRecord | null)
+  findOrCreateByTelegram?(params: {
+    readonly telegramId: string
+    readonly displayName: string
+    readonly username?: string | null
+  }):
+    | Promise<{ readonly user: LocalUserRecord; readonly organization: LocalOrganizationRecord }>
+    | { readonly user: LocalUserRecord; readonly organization: LocalOrganizationRecord }
+}
+
+export interface AuthServiceConfig {
+  readonly store: AuthStore
+  readonly origin: string
+  readonly signingKey?: string
+  readonly sessionSigner?: SessionSigner
+  readonly browserIdentityNamespace?: string
+  readonly accountResolver?: AccountResolver
+  readonly sendApproval?: SendLoginApprovalFn
+  readonly now?: () => number
+}
+
+function asAuthError(code: AuthError["code"], error: unknown, fallback: string): AuthError {
+  return new AuthError({
+    code,
+    message: error instanceof Error ? error.message : fallback,
+  })
+}
+
+effect function resolveActiveAccount(
+  store: AuthStore,
+  resolver: AccountResolver | undefined,
+  userId: string,
+  organizationId: string,
+  telegramId: string,
+): ({ readonly user: LocalUserRecord; readonly organization: LocalOrganizationRecord } | null)!AuthError {
+  const user = try tryPromise({
+    try: async () => (resolver ? await resolver.resolveUser(userId) : store.findLocalUserById(userId)),
+    catch: (error) => asAuthError("unavailable", error, "Failed resolving user"),
+  })
+  const organization = try tryPromise({
+    try: async () =>
+      resolver
+        ? await resolver.resolveOrganization(organizationId)
+        : store.findLocalOrganizationById(organizationId),
+    catch: (error) => asAuthError("unavailable", error, "Failed resolving organization"),
+  })
+  if (
+    !user ||
+    !organization ||
+    !user.is_active ||
+    user.deleted_at !== null ||
+    !organization.is_active ||
+    user.organization_id !== organizationId ||
+    user.telegram_id !== telegramId
+  ) {
+    return null
+  }
+  return { user, organization }
+}
+
+effect function issueWalletChallenge(
+  store: AuthStore,
+  namespace: string,
+  nowMs: () => number,
+  wallet: WalletAddress,
+  origin: string,
+): ChallengeResponseDto!AuthError {
+  const validPubkey = try Effect.try({
+    try: () => isValidSolanaPubkey(wallet),
+    catch: () => new AuthError({ code: "invalid_request", message: "Expected a Solana public key" }),
+  })
+  if (!validPubkey) {
+    throw new AuthError({ code: "invalid_request", message: "Expected a Solana public key" })
+  }
+  const validOrigin = try Effect.try({
+    try: () => isLoopbackOrigin(origin),
+    catch: () => new AuthError({ code: "forbidden", message: "Expected the loopback origin" }),
+  })
+  if (!validOrigin) {
+    throw new AuthError({ code: "forbidden", message: "Expected the loopback origin" })
+  }
+  const nowSeconds = Math.floor(nowMs() / 1000)
+  const expiresAtSeconds = nowSeconds + CHALLENGE_TTL_SECONDS
+  const nonce = try Effect.try({
+    try: () => generateChallengeNonce(),
+    catch: (error) => asAuthError("unavailable", error, "Failed generating challenge nonce"),
+  })
+  const message = try Effect.try({
+    try: () =>
+      formatWalletChallengeMessage({
+        origin,
+        wallet,
+        nonce,
+        expiresAtSeconds,
+        namespace,
+      }),
+    catch: (error) => asAuthError("invalid_request", error, "Failed formatting challenge message"),
+  })
+  try Effect.try({
+    try: () =>
+      store.insertChallenge(
+        { nonce, wallet, message, expires_at: expiresAtSeconds, origin },
+        nowSeconds,
+      ),
+    catch: (error) => asAuthError("unavailable", error, "Failed storing challenge"),
+  })
+  return { nonce, message }
+}
+
+effect function createWalletSession(
+  store: AuthStore,
+  nowMs: () => number,
+  nonce: string,
+  signatureBase64: string,
+  origin: string,
+): SessionCreateResponseDto!AuthError {
+  const nowSeconds = Math.floor(nowMs() / 1000)
+  const challenge = try Effect.try({
+    try: () => store.getActiveChallenge(nonce, origin, nowSeconds),
+    catch: (error) => asAuthError("unavailable", error, "Failed reading challenge"),
+  })
+  if (challenge === null) {
+    throw new AuthError({ code: "unauthenticated", message: "Challenge expired or already used" })
+  }
+  const verified = try Effect.try({
+    try: () => verifySolanaEd25519Signature(challenge.wallet, challenge.message, signatureBase64),
+    catch: () => new AuthError({ code: "unauthenticated", message: "Invalid wallet signature" }),
+  })
+  if (!verified) {
+    throw new AuthError({
+      code: "unauthenticated",
+      message: "Signature does not authenticate this wallet",
+    })
+  }
+  const token = try Effect.try({
+    try: () => generateWalletSessionToken(),
+    catch: (error) => asAuthError("unavailable", error, "Failed generating session token"),
+  })
+  const tokenDigest = try Effect.try({
+    try: () => sha256Hex(token),
+    catch: (error) => asAuthError("unavailable", error, "Failed hashing session token"),
+  })
+  const committed = try Effect.try({
+    try: () =>
+      store.consumeChallengeAndInsertSession({
+        nonce,
+        sessionDigest: tokenDigest,
+        wallet: challenge.wallet as WalletAddress,
+        expiresAtSeconds: nowSeconds + WALLET_SESSION_TTL_SECONDS,
+        origin,
+        nowSeconds,
+      }),
+    catch: (error) => asAuthError("unavailable", error, "Failed persisting wallet session"),
+  })
+  if (!committed) {
+    throw new AuthError({ code: "unauthenticated", message: "Challenge expired or already used" })
+  }
+  return { wallet: challenge.wallet as WalletAddress, session_token: token }
+}
+
+effect function issueLoginLinkFlow(
+  config: AuthServiceConfig,
+  nowMs: () => number,
+  telegramId: TelegramUserId,
+  eventId: string,
+  displayName: string,
+  username?: string,
+): (string | null)!AuthError {
+  if (!POSITIVE_INT_RE.test(telegramId) || !POSITIVE_INT_RE.test(eventId)) {
+    throw new AuthError({ code: "invalid_request", message: "Invalid Telegram login identity" })
+  }
+  const alreadyIssued = try Effect.try({
+    try: () => config.store.hasLoginLinkEvent(telegramId, eventId),
+    catch: (error) => asAuthError("unavailable", error, "Failed checking login event"),
+  })
+  if (alreadyIssued) return null
+
+  const account = try tryPromise({
+    try: async () =>
+      config.accountResolver?.findOrCreateByTelegram
+        ? await config.accountResolver.findOrCreateByTelegram({
+            telegramId,
+            displayName,
+            username: username ?? null,
+          })
+        : config.store.findOrCreateLocalAccount({
+            telegramId,
+            displayName,
+            username: username ?? null,
+          }),
+    catch: (error) => asAuthError("unavailable", error, "Failed resolving Telegram account"),
+  })
+  const active = try resolveActiveAccount(
+    config.store,
+    config.accountResolver,
+    account.user.id,
+    account.organization.id,
+    telegramId,
+  )
+  if (active === null) {
+    throw new AuthError({ code: "forbidden", message: "Account unavailable" })
+  }
+  const linkToken = try Effect.try({
+    try: () => generateOpaqueSecret(),
+    catch: (error) => asAuthError("unavailable", error, "Failed generating login link token"),
+  })
+  const linkDigest = try Effect.try({
+    try: () => sha256Hex(linkToken),
+    catch: (error) => asAuthError("unavailable", error, "Failed hashing login link token"),
+  })
+  try Effect.try({
+    try: () =>
+      config.store.issueLoginLinkRow({
+        digest: linkDigest,
+        userId: active.user.id,
+        organizationId: active.organization.id,
+        telegramId,
+        eventId,
+        expiresMs: nowMs() + LOGIN_LINK_TTL_MS,
+        origin: config.origin,
+      }),
+    catch: (error) => asAuthError("unavailable", error, "Failed storing login link"),
+  })
+  return `${config.origin}/account#${linkToken}`
+}
+
+effect function beginBrowserLoginFlow(
+  config: AuthServiceConfig,
+  nowMs: () => number,
+  linkToken: string,
+  browserSecret: string,
+): LoginBeginResponseDto!AuthError {
+  if (!isOpaqueSecret(browserSecret)) {
+    throw new AuthError({ code: "invalid_request", message: "Invalid browser request" })
+  }
+  if (!isOpaqueSecret(linkToken)) {
+    throw new AuthError({ code: "invalid_request", message: "Invalid sign-in link" })
+  }
+  const linkDigest = try Effect.try({
+    try: () => sha256Hex(linkToken),
+    catch: (error) => asAuthError("unavailable", error, "Failed hashing link token"),
+  })
+  const browserDigest = try Effect.try({
+    try: () => sha256Hex(browserSecret),
+    catch: (error) => asAuthError("unavailable", error, "Failed hashing browser secret"),
+  })
+  const link = try Effect.try({
+    try: () => config.store.getUnexpiredLoginLinkByDigest(linkDigest, nowMs()),
+    catch: (error) => asAuthError("unavailable", error, "Failed reading login link"),
+  })
+  if (link === null || link.origin !== config.origin || link.state !== "issued") {
+    throw new AuthError({
+      code: "conflict",
+      message: "This link expired or was already opened. Send /login again in Telegram.",
+    })
+  }
+  const active = try resolveActiveAccount(
+    config.store,
+    config.accountResolver,
+    link.user_id,
+    link.organization_id,
+    link.telegram_id,
+  )
+  if (active === null) {
+    throw new AuthError({ code: "forbidden", message: "Account unavailable" })
+  }
+  const approvalToken = try Effect.try({
+    try: () => generateOpaqueSecret(),
+    catch: (error) => asAuthError("unavailable", error, "Failed generating approval token"),
+  })
+  const approvalDigest = try Effect.try({
+    try: () => sha256Hex(approvalToken),
+    catch: (error) => asAuthError("unavailable", error, "Failed hashing approval token"),
+  })
+  const code = try Effect.try({
+    try: () => generateConfirmationCode(),
+    catch: (error) => asAuthError("unavailable", error, "Failed generating confirmation code"),
+  })
+  const moved = try Effect.try({
+    try: () =>
+      config.store.transitionLoginLinkToPending({
+        linkDigest: link.digest,
+        browserDigest,
+        approvalDigest,
+        code,
+        nowMs: nowMs(),
+      }),
+    catch: () => new AuthError({ code: "conflict", message: "Sign-in link already opened" }),
+  })
+  if (!moved) {
+    throw new AuthError({ code: "conflict", message: "Sign-in link already opened" })
+  }
+  if (config.sendApproval) {
+    const delivered = try exit(
+      tryPromise({
+        try: async () => {
+          await config.sendApproval!(link.telegram_id, code, approvalToken)
+        },
+        catch: (error) => asAuthError("unavailable", error, "Telegram confirmation delivery failed"),
+      }),
+    )
+    if (Exit.isFailure(delivered)) {
+      try Effect.try({
+        try: () => config.store.markLoginLinkFailed(link.digest),
+        catch: (error) => asAuthError("unavailable", error, "Failed marking login failed"),
+      })
+      throw new AuthError({
+        code: "unavailable",
+        message: "The Telegram confirmation could not be delivered. Send /login again.",
+      })
+    }
+  }
+  return { code, expiresAt: link.expires }
+}
+
+effect function exchangeBrowserLoginFlow(
+  config: AuthServiceConfig,
+  sessionSigner: SessionSigner,
+  nowMs: () => number,
+  browserSecret: string,
+): LoginExchangeResponseDto!AuthError {
+  if (!isOpaqueSecret(browserSecret)) {
+    throw new AuthError({ code: "invalid_request", message: "Invalid browser request" })
+  }
+  const browserDigest = try Effect.try({
+    try: () => sha256Hex(browserSecret),
+    catch: (error) => asAuthError("unavailable", error, "Failed hashing browser secret"),
+  })
+  const link = try Effect.try({
+    try: () => config.store.getLatestLoginLinkByBrowserDigest(browserDigest),
+    catch: (error) => asAuthError("unavailable", error, "Failed reading login link"),
+  })
+  if (link === null || link.origin !== config.origin || link.expires <= nowMs()) {
+    throw new AuthError({
+      code: "expired",
+      message: "Sign-in expired. Send /login again in Telegram.",
+    })
+  }
+  if (link.state === "pending") {
+    return { pending: true }
+  }
+  if (link.state !== "approved") {
+    throw new AuthError({
+      code: "conflict",
+      message: "Sign-in was declined, replaced or already completed. Send /login again.",
+    })
+  }
+  const active = try resolveActiveAccount(
+    config.store,
+    config.accountResolver,
+    link.user_id,
+    link.organization_id,
+    link.telegram_id,
+  )
+  if (active === null) {
+    throw new AuthError({ code: "forbidden", message: "Account unavailable" })
+  }
+  const assertion = try tryPromise({
+    try: async () =>
+      await sessionSigner.createSession(link.user_id, link.organization_id, {
+        telegramId: link.telegram_id,
+      }),
+    catch: (error) => asAuthError("unavailable", error, "Failed signing session assertion"),
+  })
+  const browserToken = try Effect.try({
+    try: () => generateOpaqueSecret(),
+    catch: (error) => asAuthError("unavailable", error, "Failed generating browser token"),
+  })
+  const sessionDigest = try Effect.try({
+    try: () => sha256Hex(browserToken),
+    catch: (error) => asAuthError("unavailable", error, "Failed hashing browser token"),
+  })
+  const consumed = try Effect.try({
+    try: () =>
+      config.store.consumeApprovedLoginAndCreateSession({
+        linkDigest: link.digest,
+        browserDigest,
+        sessionDigest,
+        userId: link.user_id,
+        organizationId: link.organization_id,
+        telegramId: link.telegram_id,
+        expiresMs: nowMs() + BROWSER_SESSION_TTL_MS,
+        origin: config.origin,
+        assertion: assertion.token,
+        nowMs: nowMs(),
+      }),
+    catch: (error) => asAuthError("unavailable", error, "Failed committing browser session"),
+  })
+  if (!consumed) {
+    throw new AuthError({ code: "conflict", message: "Sign-in already completed" })
+  }
+  return { token: browserToken }
+}
+
+export effect function createAuthHandle(config: AuthServiceConfig): AuthHandle!AuthError {
+  const validOrigin = try Effect.try({
+    try: () => isLoopbackOrigin(config.origin),
+    catch: () => new AuthError({ code: "invalid_request", message: "Expected a loopback origin" }),
+  })
+  if (!validOrigin) {
+    throw new AuthError({ code: "invalid_request", message: "Expected a loopback origin" })
+  }
+  const namespace = try Effect.try({
+    try: () =>
+      validateBrowserIdentityNamespace(
+        config.browserIdentityNamespace ?? DEFAULT_BROWSER_IDENTITY_NAMESPACE,
+      ),
+    catch: (error) => asAuthError("invalid_request", error, "Invalid browser identity namespace"),
+  })
+  const nowMs = config.now ?? (() => Date.now())
+  const signingKey =
+    config.signingKey ??
+    (try Effect.try({
+      try: () => generateOpaqueSecret(),
+      catch: (error) => asAuthError("unavailable", error, "Failed creating session key"),
+    }))
+  const sessionSigner =
+    config.sessionSigner ??
+    (try Effect.try({
+      try: () => createLocalHmacSessionSigner(signingKey, nowMs, BROWSER_SESSION_TTL_MS),
+      catch: (error) => asAuthError("invalid_request", error, "Invalid local session signing key"),
+    }))
+  const pairing = createPairingService({ store: config.store, now: nowMs })
+
+  return {
+    issueChallenge: (wallet, origin) =>
+      issueWalletChallenge(config.store, namespace, nowMs, wallet, origin),
+    createSession: (nonce, signatureBase64, origin) =>
+      createWalletSession(config.store, nowMs, nonce, signatureBase64, origin),
+    effect authenticateBearer(authorizationHeader, origin) {
+      if (!authorizationHeader.startsWith("Bearer ob2_") || authorizationHeader.length !== 54) {
+        throw new AuthError({ code: "unauthenticated", message: "Wallet login required" })
+      }
+      const token = authorizationHeader.slice(7)
+      const tokenDigest = try Effect.try({
+        try: () => sha256Hex(token),
+        catch: (error) => asAuthError("unavailable", error, "Failed hashing bearer token"),
+      })
+      const wallet = try Effect.try({
+        try: () =>
+          config.store.getActiveWalletSession(tokenDigest, origin, Math.floor(nowMs() / 1000)),
+        catch: (error) => asAuthError("unavailable", error, "Failed reading wallet session"),
+      })
+      if (wallet === null) {
+        throw new AuthError({ code: "unauthenticated", message: "Wallet session expired or invalid" })
+      }
+      return wallet
+    },
+    createPairingCode: (wallet, channel) => pairing.createPairingCode(wallet, channel),
+    effect consumePairingCommand(channel, conversation, eventId, command) {
+      const res = try pairing.consumePairingCommand(channel, conversation, eventId, command)
+      return { paired: res.paired, text: res.text }
+    },
+    resolveLinkedWallet: (channel, conversation) =>
+      pairing.resolveLinkedWallet(channel, conversation),
+    issueTelegramLoginLink: (telegramId, eventId, displayName, username) =>
+      issueLoginLinkFlow(config, nowMs, telegramId, eventId, displayName, username),
+    beginBrowserLogin: (linkToken, browserSecret) =>
+      beginBrowserLoginFlow(config, nowMs, linkToken, browserSecret),
+    effect confirmTelegramLogin(telegramId, approvalToken, allow) {
+      if (!isOpaqueSecret(approvalToken)) return false
+      const approvalDigest = try Effect.try({
+        try: () => sha256Hex(approvalToken),
+        catch: (error) => asAuthError("unavailable", error, "Failed hashing approval token"),
+      })
+      const link = try Effect.try({
+        try: () => config.store.getPendingLoginLinkByApproval(approvalDigest, telegramId, nowMs()),
+        catch: (error) => asAuthError("unavailable", error, "Failed reading pending login"),
+      })
+      if (link === null || link.origin !== config.origin) return false
+      const active = try resolveActiveAccount(
+        config.store,
+        config.accountResolver,
+        link.user_id,
+        link.organization_id,
+        telegramId,
+      )
+      if (active === null) return false
+      return try Effect.try({
+        try: () => config.store.transitionPendingLoginLink(link.digest, allow, nowMs()),
+        catch: (error) => asAuthError("unavailable", error, "Failed updating login confirmation"),
+      })
+    },
+    exchangeBrowserLogin: (browserSecret) =>
+      exchangeBrowserLoginFlow(config, sessionSigner, nowMs, browserSecret),
+    effect authenticateAccountSession(authorizationHeader) {
+      if (!authorizationHeader.startsWith("Bearer ")) {
+        throw new AuthError({ code: "unauthenticated", message: "Sign in with a new /login link from Telegram." })
+      }
+      const token = authorizationHeader.slice(7)
+      if (!isOpaqueSecret(token)) {
+        throw new AuthError({ code: "unauthenticated", message: "Sign in with a new /login link from Telegram." })
+      }
+      const tokenDigest = try Effect.try({
+        try: () => sha256Hex(token),
+        catch: (error) => asAuthError("unavailable", error, "Failed hashing session token"),
+      })
+      const stored = try Effect.try({
+        try: () => config.store.getActiveBrowserSession(tokenDigest, nowMs()),
+        catch: (error) => asAuthError("unavailable", error, "Failed reading browser session"),
+      })
+      if (stored === null || stored.origin !== config.origin) {
+        throw new AuthError({ code: "unauthenticated", message: "Sign in with a new /login link from Telegram." })
+      }
+      const claims = try tryPromise({
+        try: async () => await sessionSigner.validateSession(stored.assertion),
+        catch: (error) => asAuthError("unavailable", error, "Failed validating session assertion"),
+      })
+      if (
+        !claims ||
+        claims.userId !== stored.user_id ||
+        claims.organizationId !== stored.organization_id ||
+        claims.telegramId !== stored.telegram_id
+      ) {
+        throw new AuthError({ code: "unauthenticated", message: "Sign in with a new /login link from Telegram." })
+      }
+      const active = try resolveActiveAccount(
+        config.store,
+        config.accountResolver,
+        stored.user_id,
+        stored.organization_id,
+        stored.telegram_id,
+      )
+      if (active === null) {
+        throw new AuthError({ code: "unauthenticated", message: "Sign in with a new /login link from Telegram." })
+      }
+      const info: AccountInfoDto = {
+        userId: active.user.id,
+        organizationId: active.organization.id,
+        telegramId: active.user.telegram_id,
+        username: active.user.telegram_username,
+        name: active.user.name ?? "Telegram user",
+        mode: "free-local",
+        fundingEnabled: false,
+      }
+      return info
+    },
+    effect revokeAccountSession(authorizationHeader) {
+      const token = authorizationHeader.startsWith("Bearer ") ? authorizationHeader.slice(7) : ""
+      if (!isOpaqueSecret(token)) {
+        throw new AuthError({ code: "unauthenticated", message: "Session already ended." })
+      }
+      const tokenDigest = try Effect.try({
+        try: () => sha256Hex(token),
+        catch: (error) => asAuthError("unavailable", error, "Failed hashing session token"),
+      })
+      try Effect.try({
+        try: () => config.store.deleteBrowserSession(tokenDigest, config.origin),
+        catch: (error) => asAuthError("unavailable", error, "Failed revoking browser session"),
+      })
+    },
+  }
+}
+
+export function makeAuthPortLayer(config: AuthServiceConfig): Layer.Layer<AuthPort, AuthError> {
+  return Layer.effect(AuthPort, createAuthHandle(config))
+}
+
+export function createAccountPortalOperations(
+  origin: string,
+  auth: AuthHandle,
+): AccountPortalOperations {
+  return {
+    origin,
+    async getAccount(authorizationHeader: string) {
+      return await runPromise(
+        effect {
+          return auth.authenticateAccountSession(authorizationHeader) catch () => null
+        },
+      )
+    },
+    async beginLogin(linkToken: string, browserSecret: string) {
+      return await runPromise(
+        effect {
+          return effect {
+            const data = try auth.beginBrowserLogin(linkToken, browserSecret)
+            return { ok: true as const, data }
+          } catch (err) => {
+            const status =
+              err.code === "invalid_request"
+                ? (400 as const)
+                : err.code === "forbidden"
+                  ? (403 as const)
+                  : err.code === "unavailable"
+                    ? (503 as const)
+                    : (409 as const)
+            return { ok: false as const, status, error: err.message }
+          }
+        },
+      )
+    },
+    async exchangeLogin(browserSecret: string) {
+      return await runPromise(
+        effect {
+          return effect {
+            const data = try auth.exchangeBrowserLogin(browserSecret)
+            const status = "pending" in data ? (202 as const) : (200 as const)
+            return { ok: true as const, status, data }
+          } catch (err) => {
+            const status =
+              err.code === "invalid_request"
+                ? (400 as const)
+                : err.code === "forbidden"
+                  ? (403 as const)
+                  : err.code === "expired"
+                    ? (410 as const)
+                    : (409 as const)
+            return { ok: false as const, status, error: err.message }
+          }
+        },
+      )
+    },
+    async logout(authorizationHeader: string) {
+      return await runPromise(
+        effect {
+          return effect {
+            try auth.revokeAccountSession(authorizationHeader)
+            return { ok: true as const, data: { ok: true as const } }
+          } catch (err) => ({ ok: false as const, status: 401 as const, error: err.message })
+        },
+      )
+    },
+  }
+}
+
+export interface LoginConformanceController {
+  reset(): void!!
+  dispatch(key: string, event: LoginSpec.Event, by: CoreSpec.Actor): ("accepted" | "refused")!!
+  receive(key: string, raw: unknown, by: unknown): ("accepted" | "refused")!!
+  observe(key: string): LoginSpec.PublicLoginView!!
+}
+
+export effect function createLoginConformanceController(): LoginConformanceController!! {
+  const states = new Map<string, LoginSpec.LoginState>()
+
+  function getState(key: string): LoginSpec.LoginState {
+    return states.get(key) ?? LoginSpec.initial
+  }
+
+  return {
+    effect reset() {
+      states.clear()
+    },
+    effect dispatch(key: string, event: LoginSpec.Event, by: CoreSpec.Actor) {
+      const current = getState(key)
+      return effect {
+        const next = try LoginSpec.apply(current, event, by)
+        states.set(key, next)
+        return "accepted" as const
+      } catch () => "refused" as const
+    },
+    effect receive(key: string, raw: unknown, by: unknown) {
+      const current = getState(key)
+      return effect {
+        const parsedEvent = try LoginSpec.decodeEvent(raw)
+        const parsedSender = try LoginSpec.decodeSender(by)
+        const next = try LoginSpec.apply(current, parsedEvent, parsedSender)
+        states.set(key, next)
+        return "accepted" as const
+      } catch () => "refused" as const
+    },
+    effect observe(key: string) {
+      return LoginSpec.publicLoginView(getState(key))
+    },
+  }
+}

@@ -1,0 +1,198 @@
+{
+  "$schema": "https://turborepo.dev/schema.json",
+  "globalPassThroughEnv": ["QUINT_HOME"],
+  "globalDependencies": [
+    ".nvmrc",
+    "pnpm-workspace.yaml",
+    "tsconfig.base.json",
+    "vibestack.json",
+    ".cache/toolchain.json"
+  ],
+  "tasks": {
+    "gen": {
+      "outputs": ["gen/**", "generated/**"]
+    },
+    "@repo/ui#gen": {
+      "dependsOn": ["//#gen", "^build"],
+      "outputs": ["generated/**"]
+    },
+    "build": {
+      "dependsOn": ["gen", "//#gen", "^build"],
+      "outputs": ["dist/**", "generated/**", "storybook-static/**"]
+    },
+    "typecheck": {
+      "dependsOn": ["gen", "//#gen", "^build"],
+      "outputs": [".vibe/declarations/**"]
+    },
+    "test": {
+      "dependsOn": ["gen", "//#gen", "^build"],
+      "outputs": [".cache/test-result-*.json"]
+    },
+    "test:browser": {
+      "dependsOn": ["gen", "//#gen", "^build"],
+      "outputs": []
+    },
+    "check": {
+      "dependsOn": ["build", "typecheck", "test", "test:browser"],
+      "cache": false
+    },
+    "//#gen": {
+      "env": ["!VITE_*"],
+      "inputs": [
+        "spec/**",
+        "apps/*/package.json",
+        "apps/*/spec/**",
+        "packages/*/package.json",
+        "packages/*/spec/**",
+        "package.json",
+        "vibestack.json"
+      ],
+      "outputs": ["gen/**", "apps/*/gen/**", "packages/*/gen/**"]
+    },
+    "//#typecheck": {
+      "dependsOn": ["//#gen"],
+      "inputs": [
+        "package.json",
+        "tsconfig.json",
+        "spec/**",
+        "src/**",
+        "test/**",
+        "!**/{node_modules,dist,.vibe,.cache,.spec-cache,.turbo,generated,storybook-static}/**",
+        "!**/.DS_Store",
+        "!**/*.{md,dfy,qnt}"
+      ],
+      "outputs": []
+    },
+    "//#test": {
+      "dependsOn": ["//#gen", "^build"],
+      "inputs": [
+        "package.json",
+        "vitest.config.ts",
+        "spec/**",
+        "!spec/**/*.md",
+        "src/**",
+        "test/**",
+        "!**/{node_modules,dist,.vibe,.cache,.spec-cache,.turbo,generated,storybook-static}/**",
+        "!**/.DS_Store"
+      ],
+      "outputs": [".cache/test-result-*.json"]
+    },
+    "//#check": {
+      "dependsOn": [
+        "//#typecheck",
+        "//#test",
+        "@open-scouter/core#build",
+        "@open-scouter/core#typecheck",
+        "@open-scouter/core#test",
+        "@open-scouter/solana#build",
+        "@open-scouter/solana#typecheck",
+        "@open-scouter/solana#test",
+        "@open-scouter/custody#build",
+        "@open-scouter/custody#typecheck",
+        "@open-scouter/custody#test",
+        "@open-scouter/ledger#build",
+        "@open-scouter/ledger#typecheck",
+        "@open-scouter/ledger#test",
+        "@open-scouter/auth#build",
+        "@open-scouter/auth#typecheck",
+        "@open-scouter/auth#test",
+        "@open-scouter/agent#build",
+        "@open-scouter/agent#typecheck",
+        "@open-scouter/agent#test",
+        "@open-scouter/cli#typecheck",
+        "@open-scouter/cli#test",
+        "@open-scouter/web#build",
+        "@open-scouter/web#typecheck",
+        "@open-scouter/web#test",
+        "@open-scouter/web#test:browser"
+      ],
+      "cache": false
+    },
+    "//#lint:js": {
+      "dependsOn": [
+        "@repo/design-system#build",
+        "@open-scouter/core#build",
+        "@open-scouter/core#typecheck",
+        "@open-scouter/solana#build",
+        "@open-scouter/solana#typecheck",
+        "@open-scouter/custody#build",
+        "@open-scouter/custody#typecheck",
+        "@open-scouter/ledger#build",
+        "@open-scouter/ledger#typecheck",
+        "@open-scouter/auth#build",
+        "@open-scouter/auth#typecheck",
+        "@open-scouter/agent#build",
+        "@open-scouter/agent#typecheck",
+        "@open-scouter/cli#typecheck",
+        "@open-scouter/web#typecheck"
+      ],
+      "inputs": [
+        "src/**",
+        "test/**",
+        "apps/**",
+        "packages/**",
+        "!**/{node_modules,dist,.vibe,.cache,.spec-cache,.turbo,generated,storybook-static}/**",
+        "!**/.DS_Store",
+        "!**/*.{md,dfy,qnt}",
+        "!**/spec/**",
+        "!{apps,packages}/**/gen/**",
+        "package.json",
+        "pnpm-workspace.yaml",
+        "tsconfig.json",
+        "*.config.js",
+        "*.config.ts"
+      ],
+      "outputs": []
+    },
+    "//#lint:css": {
+      "inputs": [
+        "**/*.css",
+        "!.claude/**",
+        "!**/{node_modules,dist,.vibe,.cache,.spec-cache,.turbo,generated,storybook-static}/**",
+        "!**/.DS_Store",
+        "!{apps,packages}/**/gen/**",
+        "stylelint.config.js",
+        "package.json",
+        "pnpm-workspace.yaml"
+      ],
+      "outputs": []
+    },
+    "dev": {
+      "dependsOn": ["^build"],
+      "cache": false,
+      "persistent": true
+    },
+    "//#studio": {
+      "cache": false,
+      "persistent": true
+    },
+    "@repo/ui#build": {
+      "dependsOn": ["^build"],
+      "inputs": ["package.json", "src/**", "styles.css", "tsconfig.json"],
+      "outputs": []
+    },
+    "@repo/ui#typecheck": {
+      "dependsOn": ["^build"],
+      "outputs": []
+    },
+    "@repo/design-system#build": {
+      "dependsOn": ["^build"],
+      "outputs": ["generated/**", "design.md"]
+    },
+    "@open-scouter/cli#typecheck": {
+      "dependsOn": ["^build"],
+      "outputs": []
+    },
+    "@open-scouter/cli#test": {
+      "dependsOn": ["^build"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/package.json",
+        "$TURBO_ROOT$/spec/**/*.md",
+        "$TURBO_ROOT$/apps/*/package.json",
+        "$TURBO_ROOT$/packages/*/package.json"
+      ],
+      "outputs": [".cache/test-result-*.json"]
+    }
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "name": "@repo/design-system",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./tokens.json": "./tokens.json",
+    "./tokens.css": "./generated/tokens.css",
+    "./theme.css": "./generated/theme.css"
+  },
+  "scripts": {
+    "build": "spec tokens build",
+    "check": "spec tokens check"
+  },
+  "devDependencies": {
+    "eslint": "catalog:",
+    "eslint-plugin-better-tailwindcss": "catalog:",
+    "tailwindcss": "catalog:",
+    "typescript-eslint": "catalog:",
+    "vibestack": "https://github.com/lalalune/vibestack/releases/download/v0.2.1/vibestack-0.2.1.tgz"
+  }
+}

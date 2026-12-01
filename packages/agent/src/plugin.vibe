@@ -1,0 +1,1268 @@
+// spec/agent/index.md, "Story: Isolate agent secrets, enforce sender authorization, and require receipts for memory writes"; spec/agent/index.md, "Bounded turn lifecycle, sender authorization, receipt gating, and crash recovery"
+import {
+  AgentBridgePort,
+  MarketResearchPort,
+  OPEN_SCOUTER_VERSION,
+  parseActionId,
+  parsePlanId,
+  parseTelegramConversationId,
+  parseWalletAddress,
+  type BridgeEventResponseDto,
+  type ElizaAction as CoreElizaAction,
+  type ElizaActionResult,
+  type ElizaMemoryLike,
+  type ElizaPlugin as CoreElizaPlugin,
+  type ElizaProvider,
+  type ElizaProviderResult,
+  type ElizaRuntimeLike,
+  type ElizaStateLike,
+  type MarketResearchHandle,
+  type MarketTokenSnapshot,
+  type NlSwapPlanRequest,
+  type NlSwapPlanResponse,
+  type OpenScouterActionName,
+  type PlanId,
+  type PortfolioSnapshot,
+  type ProtocolTvlSnapshot,
+  type StewardPolicyCaps,
+  type TelegramConversationId,
+  type WalletAddress,
+} from "@open-scouter/core"
+import * as Option from "effect/Option"
+import type * as AgentSpec from "../gen/agent.effect.vibe"
+import {
+  createLoopbackBridgeClient,
+  formatNlSwapResponse,
+  formatPortfolioSnapshot,
+  formatProtocolTvlSnapshot,
+  formatTokenSnapshot,
+  type FetchLike,
+  type PendingApprovalSummary,
+  type PolicySummaryPayload,
+} from "./clients.ts"
+import type { StoredMemoryRecord } from "./pglite-memory.ts"
+import { buildSafeReviewUrl, redactSecrets } from "./secrets.ts"
+
+export type {
+  CoreElizaAction as ElizaAction,
+  CoreElizaPlugin as ElizaPlugin,
+  ElizaActionResult,
+  ElizaMemoryLike,
+  ElizaProvider,
+  ElizaProviderResult,
+  ElizaRuntimeLike,
+  ElizaStateLike,
+  OpenScouterActionName,
+}
+
+export type ActionAccessTier = "read" | "propose"
+export type RoomKind = "dm" | "group" | "unknown"
+
+export type AgentReadActionName = Extract<
+  OpenScouterActionName,
+  | "OPEN_SCOUTER_QUOTE"
+  | "OPEN_SCOUTER_STATUS"
+  | "OPEN_SCOUTER_POLICY_READ"
+  | "OPEN_SCOUTER_PENDING_APPROVALS"
+  | "OPEN_SCOUTER_MARKET_RESEARCH"
+  | "OPEN_SCOUTER_PORTFOLIO"
+>
+
+export type AgentProposeActionName = Extract<OpenScouterActionName, "OPEN_SCOUTER_PROPOSE_SWAP">
+
+export type AgentActionName = AgentReadActionName | AgentProposeActionName
+
+export interface OpenScouterElizaAction extends CoreElizaAction {
+  readonly name: AgentActionName
+  readonly tier: ActionAccessTier
+  readonly specActionKind: AgentSpec.ActionKind
+}
+
+export interface ApprovalEvaluationResult {
+  readonly requiresApproval: boolean
+  readonly planId: PlanId
+  readonly reviewUrl: string
+  readonly text: string
+}
+
+export interface OpenScouterElizaEvaluator {
+  readonly name: string
+  readonly description: string
+  readonly alwaysRun?: boolean
+  readonly validate: (
+    runtime: ElizaRuntimeLike,
+    message: ElizaMemoryLike,
+    state?: ElizaStateLike,
+  ) => Promise<boolean>
+  readonly handler: (
+    runtime: ElizaRuntimeLike,
+    message: ElizaMemoryLike,
+    state?: ElizaStateLike,
+    options?: Readonly<Record<string, unknown>>,
+  ) => Promise<ApprovalEvaluationResult | null>
+}
+
+export interface OpenScouterElizaPlugin extends CoreElizaPlugin {
+  readonly actions: readonly OpenScouterElizaAction[]
+  readonly evaluators: readonly OpenScouterElizaEvaluator[]
+}
+
+export type AgentInvocationOperation =
+  | "quote"
+  | "propose_swap"
+  | "nl_quote"
+  | "status"
+  | "policy_read"
+  | "pending_approvals"
+  | "market_token"
+  | "market_protocol"
+  | "portfolio"
+  | "facts_read"
+
+export interface AgentInvocationResult {
+  readonly ok: boolean
+  readonly data?: unknown
+  readonly error?: string
+}
+
+export interface OpenScouterAgentInvoker {
+  readonly reviewOrigin: string
+  readonly invoke: (
+    operation: AgentInvocationOperation,
+    args: Readonly<Record<string, unknown>>,
+  ) => Promise<AgentInvocationResult>
+}
+
+export interface GuardActionOptions {
+  readonly ownerEntityIds?: readonly string[]
+  readonly allowedReadEntityIds?: readonly string[]
+  readonly knownRooms?: ReadonlyMap<string, Exclude<RoomKind, "unknown">>
+  readonly resolveRoomKind?: (roomId: string) => RoomKind | Promise<RoomKind>
+  readonly isPhotoTurn?: (message: ElizaMemoryLike, state?: ElizaStateLike) => boolean
+}
+
+export interface ActionGuardDecision {
+  readonly allowed: boolean
+  readonly entityId: string | null
+  readonly roomId: string | null
+  readonly roomKind: RoomKind
+  readonly reason: string
+}
+
+export interface LocalAgentInvokerOptions {
+  readonly reviewOrigin?: string
+  readonly defaultConversation?: TelegramConversationId
+  readonly defaultWallet?: WalletAddress
+  readonly marketResearch?: MarketResearchHandle
+  readonly nlSwapPlan?: (request: NlSwapPlanRequest) => Promise<NlSwapPlanResponse>
+  readonly listPendingApprovals?: (
+    conversation: TelegramConversationId,
+  ) => Promise<readonly PendingApprovalSummary[]>
+  readonly listScopedFacts?: (
+    roomId: string,
+    entityId: string,
+  ) => Promise<readonly StoredMemoryRecord[]>
+}
+
+export interface RemoteAgentInvokerOptions {
+  readonly origin: string
+  readonly bridgeKey: string
+  readonly defaultConversation?: TelegramConversationId
+  readonly defaultWallet?: WalletAddress
+  readonly timeoutMs?: number
+  readonly fetchImpl?: FetchLike
+  readonly listScopedFacts?: (
+    roomId: string,
+    entityId: string,
+  ) => Promise<readonly StoredMemoryRecord[]>
+}
+
+export interface OpenScouterElizaPluginOptions extends GuardActionOptions {
+  readonly invoker: OpenScouterAgentInvoker
+  readonly defaultConversation?: TelegramConversationId
+  readonly defaultWallet?: WalletAddress
+  readonly knownSecrets?: readonly string[]
+}
+
+function parseAllowlist(raw: string | undefined): readonly string[] {
+  if (!raw) return []
+  return raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0)
+}
+
+function resolveOwnerEntityIds(
+  runtime: ElizaRuntimeLike,
+  options?: GuardActionOptions,
+): readonly string[] {
+  if (options?.ownerEntityIds !== undefined) {
+    return options.ownerEntityIds.map((entry) => entry.trim()).filter((entry) => entry.length > 0)
+  }
+  return parseAllowlist(runtime.getSetting?.("OWNER_ENTITY_IDS"))
+}
+
+async function resolveRoomKind(
+  roomId: string,
+  options?: GuardActionOptions,
+): Promise<RoomKind> {
+  if (options?.resolveRoomKind) {
+    return options.resolveRoomKind(roomId)
+  }
+  if (options?.knownRooms) {
+    return options.knownRooms.get(roomId) ?? "unknown"
+  }
+  return "unknown"
+}
+
+export async function evaluateActionGuard(
+  tier: ActionAccessTier,
+  runtime: ElizaRuntimeLike,
+  message: ElizaMemoryLike,
+  state?: ElizaStateLike,
+  options?: GuardActionOptions,
+): Promise<ActionGuardDecision> {
+  const verifiedEntityId = typeof message.entityId === "string" ? message.entityId.trim() : ""
+  const verifiedRoomId = typeof message.roomId === "string" ? message.roomId.trim() : ""
+
+  if (!verifiedEntityId) {
+    return {
+      allowed: false,
+      entityId: null,
+      roomId: verifiedRoomId || null,
+      roomKind: "unknown",
+      reason: "Missing platform-verified entityId",
+    }
+  }
+
+  if (!verifiedRoomId) {
+    return {
+      allowed: false,
+      entityId: verifiedEntityId,
+      roomId: null,
+      roomKind: "unknown",
+      reason: "Room is unknown",
+    }
+  }
+
+  const roomKind = await resolveRoomKind(verifiedRoomId, options)
+  const roomRegistryConfigured = Boolean(options?.resolveRoomKind || options?.knownRooms)
+  const ownerEntityIds = resolveOwnerEntityIds(runtime, options)
+
+  if (tier === "read") {
+    if (roomRegistryConfigured && roomKind === "unknown") {
+      return {
+        allowed: false,
+        entityId: verifiedEntityId,
+        roomId: verifiedRoomId,
+        roomKind,
+        reason: "Room is unknown",
+      }
+    }
+    if (options?.allowedReadEntityIds && options.allowedReadEntityIds.length > 0) {
+      const allowedSet = new Set([...options.allowedReadEntityIds, ...ownerEntityIds])
+      if (!allowedSet.has(verifiedEntityId)) {
+        return {
+          allowed: false,
+          entityId: verifiedEntityId,
+          roomId: verifiedRoomId,
+          roomKind,
+          reason: "Sender entityId is not authorized for read actions",
+        }
+      }
+    }
+    return {
+      allowed: true,
+      entityId: verifiedEntityId,
+      roomId: verifiedRoomId,
+      roomKind,
+      reason: "Read action authorized",
+    }
+  }
+
+  if (ownerEntityIds.length === 0) {
+    return {
+      allowed: false,
+      entityId: verifiedEntityId,
+      roomId: verifiedRoomId,
+      roomKind,
+      reason: "ownerEntityIds allowlist is unset",
+    }
+  }
+
+  if (!ownerEntityIds.includes(verifiedEntityId)) {
+    return {
+      allowed: false,
+      entityId: verifiedEntityId,
+      roomId: verifiedRoomId,
+      roomKind,
+      reason: "Sender entityId is not in ownerEntityIds",
+    }
+  }
+
+  if (roomKind !== "dm") {
+    return {
+      allowed: false,
+      entityId: verifiedEntityId,
+      roomId: verifiedRoomId,
+      roomKind,
+      reason: "Propose actions require a verified owner DM room",
+    }
+  }
+
+  if (options?.isPhotoTurn?.(message, state) === true) {
+    return {
+      allowed: false,
+      entityId: verifiedEntityId,
+      roomId: verifiedRoomId,
+      roomKind,
+      reason: "Photo turns are strictly read-only",
+    }
+  }
+
+  return {
+    allowed: true,
+    entityId: verifiedEntityId,
+    roomId: verifiedRoomId,
+    roomKind,
+    reason: "Owner DM propose action authorized",
+  }
+}
+
+export function guardAction(
+  action: OpenScouterElizaAction,
+  options?: GuardActionOptions,
+): OpenScouterElizaAction {
+  return {
+    ...action,
+    validate: async (runtime, message, state) => {
+      const decision = await evaluateActionGuard(action.tier, runtime, message, state, options)
+      if (!decision.allowed) {
+        return false
+      }
+      return action.validate(runtime, message, state)
+    },
+    handler: async (runtime, message, state, handlerOptions) => {
+      const decision = await evaluateActionGuard(action.tier, runtime, message, state, options)
+      if (!decision.allowed) {
+        return {
+          success: false,
+          text: `Unauthorized: ${decision.reason}`,
+          error: "unauthorized",
+        }
+      }
+      return action.handler(runtime, message, state, handlerOptions)
+    },
+  }
+}
+
+function extractPendingPlanId(
+  message: ElizaMemoryLike,
+  state?: ElizaStateLike,
+  options?: Readonly<Record<string, unknown>>,
+): PlanId | null {
+  const candidates: unknown[] = [
+    options?.["actionResult"],
+    state?.data?.["lastActionResult"],
+    state?.data?.["pendingApproval"],
+    message.content.data?.["actionResult"],
+    message.content.data?.["pendingApproval"],
+    message.content.data,
+  ]
+  for (const candidate of candidates) {
+    if (typeof candidate !== "object" || candidate === null) continue
+    const record = candidate as Record<string, unknown>
+    const nested = record["pendingApproval"]
+    if (typeof nested === "object" && nested !== null) {
+      const nestedPlanId = (nested as Record<string, unknown>)["planId"]
+      if (typeof nestedPlanId === "string") {
+        const parsed = parsePlanId(nestedPlanId)
+        if (parsed) return parsed
+      }
+    }
+    const nestedPlan = record["plan"]
+    if (typeof nestedPlan === "object" && nestedPlan !== null) {
+      const planIdFromPlan = (nestedPlan as Record<string, unknown>)["plan_id"]
+      if (typeof planIdFromPlan === "string") {
+        const parsed = parsePlanId(planIdFromPlan)
+        if (parsed) return parsed
+      }
+    }
+    const kind = record["kind"] ?? record["status"]
+    const planIdRaw = record["planId"] ?? record["plan_id"]
+    if (
+      (kind === "pending_approval" ||
+        kind === "requires_manual_approval" ||
+        record["requiresApproval"] === true) &&
+      typeof planIdRaw === "string"
+    ) {
+      const parsed = parsePlanId(planIdRaw)
+      if (parsed) return parsed
+    }
+  }
+  return null
+}
+
+export function createApprovalRequiredEvaluator(options: {
+  readonly reviewOrigin: string
+  readonly knownSecrets?: readonly string[]
+}): OpenScouterElizaEvaluator {
+  return {
+    name: "OPEN_SCOUTER_APPROVAL_REQUIRED",
+    description:
+      "Surfaces pending_approval outcomes with a verified loopback browser review link without leaking secrets.",
+    alwaysRun: true,
+    validate: async (_runtime, message, state) => extractPendingPlanId(message, state) !== null,
+    handler: async (_runtime, message, state, handlerOptions) => {
+      const planId = extractPendingPlanId(message, state, handlerOptions)
+      if (!planId) return null
+      const reviewUrl = buildSafeReviewUrl(options.reviewOrigin, planId)
+      const text = redactSecrets(
+        `Browser approval required before Steward signing. Review ID: ${planId}\nOpen in browser: ${reviewUrl}`,
+        options.knownSecrets,
+      )
+      return {
+        requiresApproval: true,
+        planId,
+        reviewUrl,
+        text,
+      }
+    },
+  }
+}
+
+export function evaluateApprovalRequired(
+  actionResult: unknown,
+  reviewOrigin: string,
+  knownSecrets?: readonly string[],
+): ApprovalEvaluationResult | null {
+  const planId = extractPendingPlanId(
+    { content: { data: { actionResult } } },
+    undefined,
+    { actionResult },
+  )
+  if (!planId) return null
+  const reviewUrl = buildSafeReviewUrl(reviewOrigin, planId)
+  const text = redactSecrets(
+    `Browser approval required before Steward signing. Review ID: ${planId}\nOpen in browser: ${reviewUrl}`,
+    knownSecrets,
+  )
+  return {
+    requiresApproval: true,
+    planId,
+    reviewUrl,
+    text,
+  }
+}
+
+function invokeLocalResearch(
+  marketResearch: MarketResearchHandle | undefined,
+  operation: "market_token" | "market_protocol" | "portfolio",
+  args: Readonly<Record<string, unknown>>,
+  defaultWallet?: WalletAddress,
+): Promise<AgentInvocationResult> {
+  if (!marketResearch) {
+    return Promise.resolve({
+      ok: false,
+      error: "unavailable: MarketResearchPort is not configured",
+    })
+  }
+  const researchLayer = Layer.succeed(MarketResearchPort, marketResearch)
+  const program: AgentInvocationResult!!MarketResearchPort = effect {
+    const port = try MarketResearchPort
+    if (operation === "market_token") {
+      const query = typeof args["query"] === "string" ? args["query"].trim() : ""
+      if (!query) {
+        return { ok: false, error: "invalid_query: token query is required" }
+      }
+      return effect {
+        const snapshot = try port.getTokenSnapshot(query)
+        return { ok: true, data: snapshot }
+      } catch (err) => ({ ok: false, error: `${err.code}: ${err.message}` })
+    }
+    if (operation === "market_protocol") {
+      const slug = typeof args["slug"] === "string" ? args["slug"].trim() : ""
+      if (!slug) {
+        return { ok: false, error: "invalid_query: protocol slug is required" }
+      }
+      return effect {
+        const snapshot = try port.getProtocolTvl(slug)
+        return { ok: true, data: snapshot }
+      } catch (err) => ({ ok: false, error: `${err.code}: ${err.message}` })
+    }
+    const rawWallet = typeof args["wallet"] === "string" ? args["wallet"].trim() : ""
+    const wallet = (rawWallet ? parseWalletAddress(rawWallet) : undefined) ?? defaultWallet
+    if (!wallet) {
+      return { ok: false, error: "invalid_query: wallet address is required for portfolio lookup" }
+    }
+    const mode = args["mode"] === "live-rpc" ? "live-rpc" : "offline-fixture"
+    return effect {
+      const snapshot = try port.getPortfolioSnapshot(wallet, mode)
+      return { ok: true, data: snapshot }
+    } catch (err) => ({ ok: false, error: `${err.code}: ${err.message}` })
+  }
+  return runPromise(Effect.provide(program, researchLayer))
+}
+
+export effect function createLocalAgentInvoker(
+  options?: LocalAgentInvokerOptions,
+): OpenScouterAgentInvoker!!AgentBridgePort {
+  const bridge = try AgentBridgePort
+  const optionalMarket = try Effect.serviceOption(MarketResearchPort)
+  const marketResearch = options?.marketResearch ?? Option.getOrUndefined(optionalMarket)
+  const layer = Layer.succeed(AgentBridgePort, bridge)
+  const reviewOrigin = options?.reviewOrigin ?? "http://127.0.0.1:8782"
+  const fallbackConversation =
+    options?.defaultConversation ?? parseTelegramConversationId("100000:111")!
+
+  return {
+    reviewOrigin,
+    invoke: async (operation, args) => {
+      const rawConv = typeof args["conversation"] === "string" ? args["conversation"] : undefined
+      const conversation = (rawConv ? parseTelegramConversationId(rawConv) : undefined) ?? fallbackConversation
+      const eventId =
+        typeof args["eventId"] === "string" && args["eventId"].length > 0
+          ? args["eventId"]
+          : `agent-${String(Date.now())}`
+
+      if (operation === "market_token" || operation === "market_protocol" || operation === "portfolio") {
+        return invokeLocalResearch(marketResearch, operation, args, options?.defaultWallet)
+      }
+
+      if (operation === "nl_quote") {
+        const text = typeof args["text"] === "string" ? args["text"].trim() : ""
+        if (!text) {
+          return { ok: false, error: "invalid_input: natural-language swap text is required" }
+        }
+        if (!options?.nlSwapPlan) {
+          return { ok: false, error: "unavailable: natural-language swap planner is not configured" }
+        }
+        const mode = args["mode"] === "live-quote" ? "live-quote" : "offline-fixture"
+        try {
+          const response = await options.nlSwapPlan({ text, mode })
+          return { ok: true, data: response }
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : "NL swap planning failed" }
+        }
+      }
+
+      if (operation === "pending_approvals") {
+        const pending = options?.listPendingApprovals
+          ? await options.listPendingApprovals(conversation)
+          : []
+        return { ok: true, data: { pending } }
+      }
+
+      if (operation === "facts_read") {
+        const roomId = typeof args["roomId"] === "string" ? args["roomId"] : ""
+        const entityId = typeof args["entityId"] === "string" ? args["entityId"] : ""
+        if (!roomId || !entityId) {
+          return { ok: false, error: "invalid_input: roomId and entityId are required" }
+        }
+        const facts = options?.listScopedFacts
+          ? await options.listScopedFacts(roomId, entityId)
+          : []
+        return { ok: true, data: { facts } }
+      }
+
+      const program: AgentInvocationResult!!AgentBridgePort = effect {
+        const port = try AgentBridgePort
+        if (operation === "quote" || operation === "propose_swap") {
+          return effect {
+            const response: BridgeEventResponseDto = try port.requestQuote(conversation, eventId)
+            const planId = response.plan_id
+            const reviewUrl = planId
+              ? try Effect.orDie(
+                  Effect.try({
+                    try: () => buildSafeReviewUrl(reviewOrigin, planId),
+                    catch: (cause) => cause,
+                  }),
+                )
+              : undefined
+            return {
+              ok: true,
+              data: {
+                ...response,
+                ...(reviewUrl
+                  ? {
+                      kind: "pending_approval",
+                      reviewUrl,
+                    }
+                  : {}),
+              },
+            }
+          } catch (err) => ({
+            ok: false,
+            error: `${err.code}: ${err.message}`,
+          })
+        }
+        if (operation === "status") {
+          const actionIdRaw = typeof args["actionId"] === "string" ? args["actionId"] : ""
+          const actionId = parseActionId(actionIdRaw)
+          if (!actionId) {
+            return { ok: false, error: "invalid_input: valid 32-hex actionId is required" }
+          }
+          return effect {
+            const response = try port.queryStatus(conversation, eventId, actionId)
+            return { ok: true, data: response }
+          } catch (err) => ({
+            ok: false,
+            error: `${err.code}: ${err.message}`,
+          })
+        }
+        return effect {
+          const summary = try port.readPolicySummary(conversation)
+          return { ok: true, data: summary }
+        } catch (err) => ({
+          ok: false,
+          error: `${err.code}: ${err.message}`,
+        })
+      }
+
+      return runPromise(Effect.provide(program, layer))
+    },
+  }
+}
+
+export function createRemoteAgentInvoker(
+  options: RemoteAgentInvokerOptions,
+): OpenScouterAgentInvoker {
+  const client = createLoopbackBridgeClient({
+    origin: options.origin,
+    bridgeKey: options.bridgeKey,
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+  })
+  const fallbackConversation =
+    options.defaultConversation ?? parseTelegramConversationId("100000:111")!
+
+  return {
+    reviewOrigin: client.origin,
+    invoke: async (operation, args) => {
+      const rawConv = typeof args["conversation"] === "string" ? args["conversation"] : undefined
+      const conversation = (rawConv ? parseTelegramConversationId(rawConv) : undefined) ?? fallbackConversation
+      const eventId =
+        typeof args["eventId"] === "string" && args["eventId"].length > 0
+          ? args["eventId"]
+          : `agent-${String(Date.now())}`
+
+      try {
+        if (operation === "nl_quote") {
+          const text = typeof args["text"] === "string" ? args["text"].trim() : ""
+          if (!text) {
+            return { ok: false, error: "invalid_input: natural-language swap text is required" }
+          }
+          const mode = args["mode"] === "live-quote" ? "live-quote" : "offline-fixture"
+          const response = await client.createNlSwapPlan({ text, mode })
+          return { ok: true, data: response }
+        }
+        if (operation === "market_token") {
+          const query = typeof args["query"] === "string" ? args["query"].trim() : ""
+          const snapshot = await client.getTokenSnapshot(query)
+          return { ok: true, data: snapshot }
+        }
+        if (operation === "market_protocol") {
+          const slug = typeof args["slug"] === "string" ? args["slug"].trim() : ""
+          const snapshot = await client.getProtocolTvl(slug)
+          return { ok: true, data: snapshot }
+        }
+        if (operation === "portfolio") {
+          const rawWallet = typeof args["wallet"] === "string" ? args["wallet"].trim() : ""
+          const wallet = (rawWallet ? parseWalletAddress(rawWallet) : undefined) ?? options.defaultWallet
+          const mode = args["mode"] === "live-rpc" ? "live-rpc" : "offline-fixture"
+          const snapshot = await client.getPortfolioSnapshot({
+            ...(wallet ? { wallet } : {}),
+            mode,
+          })
+          return { ok: true, data: snapshot }
+        }
+        if (operation === "quote" || operation === "propose_swap") {
+          const response = await client.sendBridgeEvent({
+            channel: "telegram",
+            conversation,
+            eventId,
+            text: "/quote",
+          })
+          return {
+            ok: true,
+            data: {
+              ...response,
+              ...(response.plan_id
+                ? {
+                    kind: "pending_approval",
+                    reviewUrl: buildSafeReviewUrl(client.origin, response.plan_id),
+                  }
+                : {}),
+            },
+          }
+        }
+        if (operation === "status") {
+          const actionIdRaw = typeof args["actionId"] === "string" ? args["actionId"] : ""
+          const actionId = parseActionId(actionIdRaw)
+          if (!actionId) {
+            return { ok: false, error: "invalid_input: valid 32-hex actionId is required" }
+          }
+          const response = await client.sendBridgeEvent({
+            channel: "telegram",
+            conversation,
+            eventId,
+            text: `/status ${actionId}`,
+          })
+          return { ok: true, data: response }
+        }
+        if (operation === "policy_read") {
+          const policy = await client.readPolicySummary()
+          return { ok: true, data: policy }
+        }
+        if (operation === "pending_approvals") {
+          const pending = await client.listPendingApprovals()
+          return { ok: true, data: { pending } }
+        }
+        const roomId = typeof args["roomId"] === "string" ? args["roomId"] : ""
+        const entityId = typeof args["entityId"] === "string" ? args["entityId"] : ""
+        if (!roomId || !entityId) {
+          return { ok: false, error: "invalid_input: roomId and entityId are required" }
+        }
+        const facts = options.listScopedFacts
+          ? await options.listScopedFacts(roomId, entityId)
+          : []
+        return { ok: true, data: { facts } }
+      } catch (err) {
+        return {
+          ok: false,
+          error: redactSecrets(err instanceof Error ? err.message : "Remote invoker unavailable", [
+            options.bridgeKey,
+          ]),
+        }
+      }
+    },
+  }
+}
+
+function readStringOption(
+  options: Readonly<Record<string, unknown>> | undefined,
+  data: Readonly<Record<string, unknown>> | undefined,
+  key: string,
+): string | undefined {
+  const fromOpt = options?.[key]
+  if (typeof fromOpt === "string" && fromOpt.trim().length > 0) return fromOpt.trim()
+  const fromData = data?.[key]
+  if (typeof fromData === "string" && fromData.trim().length > 0) return fromData.trim()
+  return undefined
+}
+
+function extractActionIdFromMessage(
+  message: ElizaMemoryLike,
+  options?: Readonly<Record<string, unknown>>,
+): string | undefined {
+  const explicit = readStringOption(options, message.content.data, "actionId")
+  if (explicit) return explicit
+  const text = message.content.text ?? ""
+  const match = /\b([0-9a-f]{32})\b/i.exec(text)
+  return match?.[1]?.toLowerCase()
+}
+
+const BARE_SWAP_TRIGGER_RE = /^(?:\/?quote|propose\s+swap|swap\s+quote)$/i
+
+function extractNlSwapText(
+  message: ElizaMemoryLike,
+  options?: Readonly<Record<string, unknown>>,
+): string | undefined {
+  const explicit =
+    readStringOption(options, message.content.data, "nlText") ??
+    readStringOption(options, message.content.data, "swapText") ??
+    readStringOption(options, message.content.data, "text")
+  if (explicit) return explicit
+  const raw = (message.content.text ?? "").trim()
+  if (!raw || BARE_SWAP_TRIGGER_RE.test(raw)) return undefined
+  if (raw.toLowerCase().startsWith("/quote ")) {
+    const tail = raw.slice("/quote ".length).trim()
+    return tail.length > 0 ? tail : undefined
+  }
+  return raw
+}
+
+function extractMarketResearchQuery(
+  message: ElizaMemoryLike,
+  options?: Readonly<Record<string, unknown>>,
+): { readonly kind: "token" | "protocol"; readonly value: string } | undefined {
+  const explicitProtocol =
+    readStringOption(options, message.content.data, "protocol") ??
+    readStringOption(options, message.content.data, "slug")
+  if (explicitProtocol) {
+    return { kind: "protocol", value: explicitProtocol }
+  }
+  const explicitToken =
+    readStringOption(options, message.content.data, "token") ??
+    readStringOption(options, message.content.data, "query") ??
+    readStringOption(options, message.content.data, "mint")
+  if (explicitToken) {
+    return { kind: "token", value: explicitToken }
+  }
+  const raw = (message.content.text ?? "").trim()
+  if (!raw) return undefined
+  const stripped = raw.replace(/^\/(?:price|market)\s+/i, "").trim()
+  const protoMatch = /^(?:protocol|tvl)[:\s]+([A-Za-z0-9._-]{1,80})$/i.exec(stripped)
+  if (protoMatch?.[1]) {
+    return { kind: "protocol", value: protoMatch[1] }
+  }
+  return stripped.length > 0 ? { kind: "token", value: stripped } : undefined
+}
+
+async function handleQuoteOrProposeSwap(
+  invoker: OpenScouterAgentInvoker,
+  operation: "quote" | "propose_swap",
+  message: ElizaMemoryLike,
+  actionOptions: Readonly<Record<string, unknown>> | undefined,
+  defaultConversation: TelegramConversationId | undefined,
+  knownSecrets: readonly string[] | undefined,
+): Promise<ElizaActionResult> {
+  const nlText = extractNlSwapText(message, actionOptions)
+  if (nlText) {
+    const modeRaw = readStringOption(actionOptions, message.content.data, "mode")
+    const mode = modeRaw === "live-quote" ? "live-quote" : "offline-fixture"
+    const nlRes = await invoker.invoke("nl_quote", { text: nlText, mode })
+    if (nlRes.ok && typeof nlRes.data === "object" && nlRes.data !== null) {
+      const payload = nlRes.data as NlSwapPlanResponse
+      const formatted = formatNlSwapResponse(payload, invoker.reviewOrigin, knownSecrets)
+      if (formatted.status === "clarify") {
+        return { success: true, text: formatted.text, data: payload }
+      }
+      if (formatted.status === "rejected") {
+        return { success: false, text: formatted.text, error: "rejected", data: payload }
+      }
+      const approval = payload.plan
+        ? evaluateApprovalRequired(
+            { kind: "pending_approval", plan_id: payload.plan.plan_id },
+            invoker.reviewOrigin,
+            knownSecrets,
+          )
+        : null
+      return {
+        success: true,
+        text: formatted.text,
+        data: payload,
+        ...(approval
+          ? { pendingApproval: { planId: approval.planId, reviewUrl: approval.reviewUrl } }
+          : {}),
+      }
+    }
+    if (!nlRes.error?.startsWith("unavailable:")) {
+      return {
+        success: false,
+        text: redactSecrets(nlRes.error ?? "Natural-language swap quote failed", knownSecrets),
+        error: nlRes.error ?? "unavailable",
+      }
+    }
+  }
+
+  const conversation =
+    readStringOption(actionOptions, message.content.data, "conversation") ?? defaultConversation
+  const res = await invoker.invoke(operation, {
+    ...(conversation ? { conversation } : {}),
+    eventId: message.id ?? `${operation}-${String(Date.now())}`,
+  })
+  if (!res.ok) {
+    return {
+      success: false,
+      text: redactSecrets(
+        res.error ?? (operation === "quote" ? "Quote lookup failed" : "Swap proposal failed"),
+        knownSecrets,
+      ),
+      error: res.error ?? "unavailable",
+    }
+  }
+  const payload = res.data as BridgeEventResponseDto & { readonly reviewUrl?: string }
+  const approval = evaluateApprovalRequired(payload, invoker.reviewOrigin, knownSecrets)
+  const fallbackText =
+    operation === "quote"
+      ? (payload.text ?? approval?.text ?? "Quote ready.")
+      : (approval?.text ?? payload.text ?? "Swap review prepared for browser approval.")
+  return {
+    success: true,
+    text: redactSecrets(fallbackText, knownSecrets),
+    data: payload,
+    ...(approval
+      ? { pendingApproval: { planId: approval.planId, reviewUrl: approval.reviewUrl } }
+      : {}),
+  }
+}
+
+function makeFactsProvider(invoker: OpenScouterAgentInvoker): ElizaProvider {
+  return {
+    name: "OPEN_SCOUTER_FACTS",
+    description: "Retrieves verified-sender and room-scoped durable facts from Open Scouter.",
+    dynamic: true,
+    get: async (_runtime, message) => {
+      const roomId = typeof message.roomId === "string" ? message.roomId.trim() : ""
+      const entityId = typeof message.entityId === "string" ? message.entityId.trim() : ""
+      if (!roomId || !entityId) {
+        return { text: "", values: { openScouterFactCount: 0 }, data: { facts: [] } }
+      }
+      const res = await invoker.invoke("facts_read", { roomId, entityId })
+      if (!res.ok || typeof res.data !== "object" || res.data === null) {
+        return { text: "", values: { openScouterFactCount: 0 }, data: { facts: [] } }
+      }
+      const facts = (res.data as { readonly facts?: readonly StoredMemoryRecord[] }).facts ?? []
+      const lines = facts.map((fact, idx) => `${String(idx + 1)}. ${fact.content.text}`)
+      return {
+        text: lines.length > 0 ? `Saved Facts:\n${lines.join("\n")}` : "",
+        values: { openScouterFactCount: facts.length },
+        data: { facts },
+      }
+    },
+  }
+}
+
+function makePolicyProvider(
+  invoker: OpenScouterAgentInvoker,
+  defaultConversation?: TelegramConversationId,
+): ElizaProvider {
+  return {
+    name: "OPEN_SCOUTER_POLICY",
+    description: "Exposes read-only Steward custody policy caps and approval posture.",
+    dynamic: true,
+    get: async () => {
+      const res = await invoker.invoke("policy_read", {
+        ...(defaultConversation ? { conversation: defaultConversation } : {}),
+      })
+      if (!res.ok || typeof res.data !== "object" || res.data === null) {
+        return { text: "", values: { policyAvailable: false }, data: {} }
+      }
+      const payload = res.data as PolicySummaryPayload
+      const caps: StewardPolicyCaps = payload.caps
+      const text = [
+        `Steward Policy (${payload.policyVersion}):`,
+        `perOrderCapLamports=${caps.perOrderCapLamports}, dailyCapLamports=${caps.dailyCapLamports}, maxSlippageBps=${String(caps.maxSlippageBps)}`,
+        `requireBrowserApproval=${String(caps.requireBrowserApproval)}, frozen=${String(caps.frozen)}`,
+      ].join("\n")
+      return {
+        text,
+        values: {
+          policyAvailable: true,
+          policyVersion: payload.policyVersion,
+          requireBrowserApproval: caps.requireBrowserApproval,
+          frozen: caps.frozen,
+        },
+        data: { policyVersion: payload.policyVersion, caps },
+      }
+    },
+  }
+}
+
+function makeMarketResearchAction(
+  invoker: OpenScouterAgentInvoker,
+  guardConfig: GuardActionOptions,
+  knownSecrets?: readonly string[],
+): OpenScouterElizaAction {
+  return guardAction(
+    {
+      name: "OPEN_SCOUTER_MARKET_RESEARCH",
+      tier: "read",
+      specActionKind: "ActionMarketRead",
+      similes: ["CHECK_TOKEN_PRICE", "LOOKUP_DEFI_TVL", "SOLANA_MARKET_RESEARCH"],
+      description:
+        "Read-only market research lookup for Solana token snapshots and DeFi protocol TVL with source citation and timestamp. Never mutates memory or signs swaps.",
+      validate: async (_runtime, message) => Boolean(extractMarketResearchQuery(message)),
+      handler: async (_runtime, message, _state, actionOptions) => {
+        const parsed = extractMarketResearchQuery(message, actionOptions)
+        if (!parsed) {
+          return {
+            success: false,
+            text: "Provide a token symbol/mint or protocol slug to research.",
+            error: "invalid_input",
+          }
+        }
+        if (parsed.kind === "protocol") {
+          const res = await invoker.invoke("market_protocol", { slug: parsed.value })
+          if (!res.ok || typeof res.data !== "object" || res.data === null) {
+            return {
+              success: false,
+              text: redactSecrets(res.error ?? "Protocol TVL lookup failed", knownSecrets),
+              error: res.error ?? "unavailable",
+            }
+          }
+          const snapshot = res.data as ProtocolTvlSnapshot
+          return {
+            success: true,
+            text: formatProtocolTvlSnapshot(snapshot, knownSecrets),
+            data: snapshot,
+          }
+        }
+        const tokenRes = await invoker.invoke("market_token", { query: parsed.value })
+        if (!tokenRes.ok || typeof tokenRes.data !== "object" || tokenRes.data === null) {
+          return {
+            success: false,
+            text: redactSecrets(tokenRes.error ?? "Token market lookup failed", knownSecrets),
+            error: tokenRes.error ?? "unavailable",
+          }
+        }
+        const snapshot = tokenRes.data as MarketTokenSnapshot
+        return {
+          success: true,
+          text: formatTokenSnapshot(snapshot, knownSecrets),
+          data: snapshot,
+        }
+      },
+    },
+    guardConfig,
+  )
+}
+
+function makePortfolioAction(
+  invoker: OpenScouterAgentInvoker,
+  guardConfig: GuardActionOptions,
+  defaultWallet?: WalletAddress,
+  knownSecrets?: readonly string[],
+): OpenScouterElizaAction {
+  return guardAction(
+    {
+      name: "OPEN_SCOUTER_PORTFOLIO",
+      tier: "read",
+      specActionKind: "ActionPortfolioRead",
+      similes: ["CHECK_PORTFOLIO", "SHOW_STEWARD_BALANCES"],
+      description:
+        "Read-only Steward wallet balance and USD portfolio valuation lookup. Never mutates memory or signs swaps.",
+      validate: async () => true,
+      handler: async (_runtime, message, _state, actionOptions) => {
+        const wallet = readStringOption(actionOptions, message.content.data, "wallet") ?? defaultWallet
+        const modeRaw = readStringOption(actionOptions, message.content.data, "mode")
+        const mode = modeRaw === "live-rpc" ? "live-rpc" : "offline-fixture"
+        const res = await invoker.invoke("portfolio", {
+          ...(wallet ? { wallet } : {}),
+          mode,
+        })
+        if (!res.ok || typeof res.data !== "object" || res.data === null) {
+          return {
+            success: false,
+            text: redactSecrets(res.error ?? "Portfolio lookup failed", knownSecrets),
+            error: res.error ?? "unavailable",
+          }
+        }
+        const snapshot = res.data as PortfolioSnapshot
+        return {
+          success: true,
+          text: formatPortfolioSnapshot(snapshot, knownSecrets),
+          data: snapshot,
+        }
+      },
+    },
+    guardConfig,
+  )
+}
+
+function makeReadTradingActions(
+  invoker: OpenScouterAgentInvoker,
+  guardConfig: GuardActionOptions,
+  defaultConversation?: TelegramConversationId,
+  knownSecrets?: readonly string[],
+): readonly OpenScouterElizaAction[] {
+  const quoteReadAction = guardAction(
+    {
+      name: "OPEN_SCOUTER_QUOTE",
+      tier: "read",
+      specActionKind: "ActionCheckStatus",
+      similes: ["CHECK_SWAP_QUOTE", "PREVIEW_OFFLINE_QUOTE", "PARSE_NL_SWAP_QUOTE"],
+      description:
+        "Read-only lookup of offline or natural-language Solana swap quotes with structured clarification. Never signs.",
+      validate: async (_runtime, message) =>
+        Boolean((message.content.text ?? "").trim() || message.content.data),
+      handler: async (_runtime, message, _state, actionOptions) =>
+        handleQuoteOrProposeSwap(
+          invoker,
+          "quote",
+          message,
+          actionOptions,
+          defaultConversation,
+          knownSecrets,
+        ),
+    },
+    guardConfig,
+  )
+
+  const statusReadAction = guardAction(
+    {
+      name: "OPEN_SCOUTER_STATUS",
+      tier: "read",
+      specActionKind: "ActionCheckStatus",
+      similes: ["CHECK_SWAP_STATUS", "GET_ACTION_RECEIPT"],
+      description: "Read-only status lookup for an Open Scouter swap action ID.",
+      validate: async (_runtime, message) => Boolean(extractActionIdFromMessage(message)),
+      handler: async (_runtime, message, _state, actionOptions) => {
+        const actionId = extractActionIdFromMessage(message, actionOptions)
+        if (!actionId) {
+          return {
+            success: false,
+            text: "Provide a 32-character hex action ID for /status.",
+            error: "invalid_input",
+          }
+        }
+        const conversation =
+          readStringOption(actionOptions, message.content.data, "conversation") ?? defaultConversation
+        const res = await invoker.invoke("status", {
+          actionId,
+          ...(conversation ? { conversation } : {}),
+          eventId: message.id ?? `status-${String(Date.now())}`,
+        })
+        if (!res.ok) {
+          return {
+            success: false,
+            text: redactSecrets(res.error ?? "Status lookup failed", knownSecrets),
+            error: res.error ?? "unavailable",
+          }
+        }
+        const payload = res.data as BridgeEventResponseDto
+        return {
+          success: true,
+          text: redactSecrets(payload.text ?? JSON.stringify(payload), knownSecrets),
+          data: payload,
+        }
+      },
+    },
+    guardConfig,
+  )
+
+  const policyReadAction = guardAction(
+    {
+      name: "OPEN_SCOUTER_POLICY_READ",
+      tier: "read",
+      specActionKind: "ActionReadPolicy",
+      similes: ["READ_STEWARD_POLICY", "SHOW_TRADING_LIMITS"],
+      description: "Read-only view of Steward custody limits and browser approval requirements.",
+      validate: async () => true,
+      handler: async (_runtime, message, _state, actionOptions) => {
+        const conversation =
+          readStringOption(actionOptions, message.content.data, "conversation") ?? defaultConversation
+        const res = await invoker.invoke("policy_read", {
+          ...(conversation ? { conversation } : {}),
+        })
+        if (!res.ok) {
+          return {
+            success: false,
+            text: redactSecrets(res.error ?? "Policy lookup failed", knownSecrets),
+            error: res.error ?? "unavailable",
+          }
+        }
+        const payload = res.data as PolicySummaryPayload
+        const text = `Policy ${payload.policyVersion}: per-order cap ${payload.caps.perOrderCapLamports} lamports, daily cap ${payload.caps.dailyCapLamports} lamports, browser approval required: ${String(payload.caps.requireBrowserApproval)}.`
+        return {
+          success: true,
+          text: redactSecrets(text, knownSecrets),
+          data: payload,
+        }
+      },
+    },
+    guardConfig,
+  )
+
+  const pendingApprovalsAction = guardAction(
+    {
+      name: "OPEN_SCOUTER_PENDING_APPROVALS",
+      tier: "read",
+      specActionKind: "ActionCheckStatus",
+      similes: ["LIST_PENDING_REVIEWS", "SHOW_PENDING_SWAPS"],
+      description: "Read-only list of swap plans awaiting browser Steward approval.",
+      validate: async () => true,
+      handler: async (_runtime, message, _state, actionOptions) => {
+        const conversation =
+          readStringOption(actionOptions, message.content.data, "conversation") ?? defaultConversation
+        const res = await invoker.invoke("pending_approvals", {
+          ...(conversation ? { conversation } : {}),
+        })
+        if (!res.ok) {
+          return {
+            success: false,
+            text: redactSecrets(res.error ?? "Pending approvals lookup failed", knownSecrets),
+            error: res.error ?? "unavailable",
+          }
+        }
+        const payload = res.data as { readonly pending?: readonly PendingApprovalSummary[] }
+        const pending = payload.pending ?? []
+        const text =
+          pending.length === 0
+            ? "No swap plans are pending browser approval."
+            : pending
+                .map((item) => `Review ID: ${item.planId} (${item.status}) - ${item.reviewUrl}`)
+                .join("\n")
+        return {
+          success: true,
+          text: redactSecrets(text, knownSecrets),
+          data: payload,
+        }
+      },
+    },
+    guardConfig,
+  )
+
+  return [quoteReadAction, statusReadAction, policyReadAction, pendingApprovalsAction]
+}
+
+export function createOpenScouterElizaPlugin(
+  options: OpenScouterElizaPluginOptions,
+): OpenScouterElizaPlugin {
+  const { invoker, defaultConversation, defaultWallet, knownSecrets } = options
+  const guardConfig: GuardActionOptions = {
+    ...(options.ownerEntityIds !== undefined ? { ownerEntityIds: options.ownerEntityIds } : {}),
+    ...(options.allowedReadEntityIds !== undefined
+      ? { allowedReadEntityIds: options.allowedReadEntityIds }
+      : {}),
+    ...(options.knownRooms !== undefined ? { knownRooms: options.knownRooms } : {}),
+    ...(options.resolveRoomKind !== undefined ? { resolveRoomKind: options.resolveRoomKind } : {}),
+    ...(options.isPhotoTurn !== undefined ? { isPhotoTurn: options.isPhotoTurn } : {}),
+  }
+
+  const approvalEvaluator = createApprovalRequiredEvaluator({
+    reviewOrigin: invoker.reviewOrigin,
+    ...(knownSecrets ? { knownSecrets } : {}),
+  })
+
+  const readTradingActions = makeReadTradingActions(
+    invoker,
+    guardConfig,
+    defaultConversation,
+    knownSecrets,
+  )
+  const marketResearchAction = makeMarketResearchAction(invoker, guardConfig, knownSecrets)
+  const portfolioAction = makePortfolioAction(invoker, guardConfig, defaultWallet, knownSecrets)
+
+  const proposeSwapAction = guardAction(
+    {
+      name: "OPEN_SCOUTER_PROPOSE_SWAP",
+      tier: "propose",
+      specActionKind: "ActionProposeQuote",
+      similes: ["PROPOSE_SOLANA_SWAP", "CREATE_SWAP_REVIEW"],
+      description:
+        "Owner-only DM action that prepares an offline or natural-language Solana swap review plan for browser Steward approval. Never signs.",
+      validate: async (_runtime, message) =>
+        Boolean((message.content.text ?? "").trim() || message.content.data),
+      handler: async (_runtime, message, _state, actionOptions) =>
+        handleQuoteOrProposeSwap(
+          invoker,
+          "propose_swap",
+          message,
+          actionOptions,
+          defaultConversation,
+          knownSecrets,
+        ),
+    },
+    guardConfig,
+  )
+
+  return {
+    name: "@elizaos/plugin-open-scouter",
+    description:
+      "Eliza v4/v3-compatible Open Scouter trading agent plugin with Steward PR #932 sender authorization, read-only market research & portfolio inspection, and browser approval surfacing.",
+    version: OPEN_SCOUTER_VERSION,
+    providers: [
+      makeFactsProvider(invoker),
+      makePolicyProvider(invoker, defaultConversation),
+    ],
+    actions: [
+      ...readTradingActions,
+      marketResearchAction,
+      portfolioAction,
+      proposeSwapAction,
+    ],
+    evaluators: [approvalEvaluator],
+  }
+}

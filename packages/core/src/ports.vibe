@@ -1,0 +1,369 @@
+import type {
+  ActionId,
+  ChatChannel,
+  IdempotencyKey,
+  MessageDigest,
+  PlanId,
+  SwapDirectionName,
+  TelegramConversationId,
+  TelegramUserId,
+  WalletAddress,
+} from "./brand.vibe"
+import type {
+  AccountInfoDto,
+  BridgeEventRequestDto,
+  BridgeEventResponseDto,
+  ChallengeResponseDto,
+  FixtureConfigDto,
+  LoginBeginResponseDto,
+  LoginExchangeResponseDto,
+  MarketTokenSnapshot,
+  PairingCodeResponseDto,
+  PortfolioSnapshot,
+  ProtocolTvlSnapshot,
+  SessionCreateResponseDto,
+  SimulationSummaryDto,
+  SwapActionDto,
+  SwapIntentDto,
+  SwapPlanReviewDto,
+} from "./dto.vibe"
+import type {
+  GovernedSolanaSigningGrant,
+  PolicyAuditEvent,
+  PolicyDecision,
+  StewardPolicyCaps,
+  StewardPolicyRule,
+  StewardSignOutcome,
+  StewardWalletRecord,
+  StewardWalletSummary,
+} from "./policy.vibe"
+
+export error SolanaPolicyError {
+  code:
+    | "invalid_route"
+    | "invalid_whirlpool"
+    | "invalid_fixture"
+    | "simulation_failed"
+    | "invalid_transaction"
+  message: string
+}
+
+export error CustodyError {
+  code:
+    | "disabled"
+    | "invalid_config"
+    | "not_provisioned"
+    | "owner_mismatch"
+    | "policy_rejected"
+    | "frozen"
+    | "signer_failed"
+    | "migration_failed"
+  message: string
+}
+
+export error LedgerError {
+  code:
+    | "invalid_request"
+    | "ineligible_transaction"
+    | "not_found"
+    | "conflict"
+    | "unavailable"
+  message: string
+}
+
+export error AuthError {
+  code:
+    | "unauthenticated"
+    | "forbidden"
+    | "invalid_request"
+    | "conflict"
+    | "expired"
+    | "unavailable"
+  message: string
+}
+
+export error AgentBridgeError {
+  code: "unauthorized" | "invalid_input" | "policy_denied" | "unavailable"
+  message: string
+}
+
+export error MarketResearchError {
+  code: "invalid_query" | "not_found" | "rate_limited" | "unavailable"
+  message: string
+}
+
+export interface DecodedWhirlpoolLeg {
+  readonly variant: 17 | 47
+  readonly aToB: boolean
+  readonly bps: number
+  readonly inputIndex: number
+  readonly outputIndex: number
+}
+
+export interface DecodedExactInput {
+  readonly inputAmount: bigint
+  readonly quotedOutput: bigint
+  readonly slippageBps: number
+  readonly minimumOutput: bigint
+  readonly legs: readonly DecodedWhirlpoolLeg[]
+}
+
+export interface CompiledSwapMessage {
+  readonly messageBytes: Uint8Array
+  readonly recentBlockhash: string
+  readonly messageSha256: MessageDigest
+  readonly simulation: SimulationSummaryDto
+}
+
+export interface BroadcastReceipt {
+  readonly signature: string
+  readonly slot: number
+  readonly executionResult: "success" | "failed"
+  readonly output: string
+  readonly walletSolDelta: string
+  readonly walletUsdcDelta: string
+  readonly feeLamports: string
+  readonly observedAt: number
+  readonly chainError?: string
+}
+
+export interface SolanaChainHandle {
+  readonly direction: SwapDirectionName
+  readonly inputMint: string
+  readonly outputMint: string
+  readonly quote: DecodedExactInput
+  fixtureConfig(browserIdentityNamespace: string): FixtureConfigDto!!
+  latestBlockhash(): string!!
+  fundFixtureWallet(wallet: WalletAddress): void!SolanaPolicyError
+  compileAndSimulate(signer: WalletAddress): CompiledSwapMessage!SolanaPolicyError
+  simulateMessage(messageBytes: Uint8Array): SimulationSummaryDto!SolanaPolicyError
+  broadcastSignedTransaction(
+    signedBytes: Uint8Array,
+    signer: WalletAddress,
+  ): BroadcastReceipt!SolanaPolicyError
+  hasTransaction(signature: string): boolean!!
+  expireBlockhash(): void!!
+}
+
+export service SolanaChainPort: SolanaChainHandle {
+  static readonly key = "@open-scouter/core/SolanaChainPort"
+}
+
+export interface CustodyHandle {
+  provision(owner: WalletAddress): StewardWalletSummary!CustodyError
+  getSummary(owner: WalletAddress): (StewardWalletSummary | null)!CustodyError
+  getPolicy(owner: WalletAddress): StewardPolicyCaps!CustodyError
+  setPolicy(owner: WalletAddress, caps: StewardPolicyCaps): StewardPolicyCaps!CustodyError
+  getRules(owner: WalletAddress): readonly StewardPolicyRule[]!CustodyError
+  setRules(
+    owner: WalletAddress,
+    rules: readonly StewardPolicyRule[],
+  ): readonly StewardPolicyRule[]!CustodyError
+  listAuditEvents(owner: WalletAddress, limit?: number): readonly PolicyAuditEvent[]!CustodyError
+  evaluatePolicy(
+    owner: WalletAddress,
+    grant: GovernedSolanaSigningGrant,
+  ): PolicyDecision!CustodyError
+  signApprovedMessage(
+    owner: WalletAddress,
+    messageBytes: Uint8Array,
+    grant: GovernedSolanaSigningGrant,
+  ): StewardSignOutcome!CustodyError
+  verifyRecord(owner: WalletAddress, record: StewardWalletRecord): WalletAddress!CustodyError
+  rewrapRecord(
+    owner: WalletAddress,
+    record: StewardWalletRecord,
+    sourceTenant: string,
+  ): StewardWalletRecord!CustodyError
+}
+
+export service CustodyPort: CustodyHandle {
+  static readonly key = "@open-scouter/core/CustodyPort"
+}
+
+export interface LedgerHandle {
+  createPlan(
+    wallet: WalletAddress,
+    requestKey: IdempotencyKey,
+    intent: SwapIntentDto,
+    signer: WalletAddress,
+  ): SwapPlanReviewDto!LedgerError
+  getPlan(wallet: WalletAddress, planId: PlanId): SwapPlanReviewDto!LedgerError
+  approveStewardPlan(
+    wallet: WalletAddress,
+    planId: PlanId,
+    requestKey: IdempotencyKey,
+    messageSha256: MessageDigest,
+  ): SwapActionDto!(LedgerError | CustodyError)
+  getAction(wallet: WalletAddress, actionId: ActionId): SwapActionDto!LedgerError
+  listHistory(
+    wallet: WalletAddress,
+    cursor?: ActionId,
+    limit?: number,
+  ): readonly SwapActionDto[]!LedgerError
+  handleChatEvent(
+    wallet: WalletAddress,
+    event: BridgeEventRequestDto,
+  ): BridgeEventResponseDto!(LedgerError | CustodyError)
+}
+
+export service LedgerPort: LedgerHandle {
+  static readonly key = "@open-scouter/core/LedgerPort"
+}
+
+export interface AuthHandle {
+  issueChallenge(wallet: WalletAddress, origin: string): ChallengeResponseDto!AuthError
+  createSession(
+    nonce: string,
+    signatureBase64: string,
+    origin: string,
+  ): SessionCreateResponseDto!AuthError
+  authenticateBearer(authorizationHeader: string, origin: string): WalletAddress!AuthError
+  createPairingCode(wallet: WalletAddress, channel: ChatChannel): PairingCodeResponseDto!AuthError
+  consumePairingCommand(
+    channel: ChatChannel,
+    conversation: string,
+    eventId: string,
+    command: string,
+  ): { readonly paired: boolean; readonly text: string | null }!AuthError
+  resolveLinkedWallet(channel: ChatChannel, conversation: string): (WalletAddress | null)!AuthError
+  issueTelegramLoginLink(
+    telegramId: TelegramUserId,
+    eventId: string,
+    displayName: string,
+    username?: string,
+  ): (string | null)!AuthError
+  beginBrowserLogin(linkToken: string, browserSecret: string): LoginBeginResponseDto!AuthError
+  confirmTelegramLogin(
+    telegramId: TelegramUserId,
+    approvalToken: string,
+    allow: boolean,
+  ): boolean!AuthError
+  exchangeBrowserLogin(browserSecret: string): LoginExchangeResponseDto!AuthError
+  authenticateAccountSession(authorizationHeader: string): AccountInfoDto!AuthError
+  revokeAccountSession(authorizationHeader: string): void!AuthError
+}
+
+export service AuthPort: AuthHandle {
+  static readonly key = "@open-scouter/core/AuthPort"
+}
+
+export type OpenScouterActionName =
+  | "OPEN_SCOUTER_QUOTE"
+  | "OPEN_SCOUTER_STATUS"
+  | "OPEN_SCOUTER_POLICY"
+  | "OPEN_SCOUTER_POLICY_READ"
+  | "OPEN_SCOUTER_PENDING_APPROVALS"
+  | "OPEN_SCOUTER_PROPOSE_SWAP"
+  | "OPEN_SCOUTER_MEMORY"
+  | "OPEN_SCOUTER_MARKET_RESEARCH"
+  | "OPEN_SCOUTER_PORTFOLIO"
+
+export interface ElizaMemoryLike {
+  readonly id?: string
+  readonly entityId?: string
+  readonly roomId?: string
+  readonly createdAt?: number
+  readonly content: {
+    readonly text?: string
+    readonly source?: string
+    readonly data?: Readonly<Record<string, unknown>>
+  }
+  readonly metadata?: Readonly<Record<string, unknown>>
+}
+
+export interface ElizaStateLike {
+  readonly values?: Readonly<Record<string, unknown>>
+  readonly data?: Readonly<Record<string, unknown>>
+  readonly text?: string
+}
+
+export interface ElizaRuntimeLike {
+  readonly agentId: string
+  readonly getSetting?: (key: string) => string | undefined
+}
+
+export interface ElizaProviderResult {
+  readonly text: string
+  readonly values?: Readonly<Record<string, unknown>>
+  readonly data?: Readonly<Record<string, unknown>>
+}
+
+export interface ElizaActionResult {
+  readonly success: boolean
+  readonly text: string
+  readonly data?: unknown
+  readonly error?: string
+  readonly pendingApproval?: {
+    readonly planId: PlanId
+    readonly reviewUrl: string
+  }
+}
+
+export interface ElizaProvider {
+  readonly name: string
+  readonly description: string
+  readonly dynamic?: boolean
+  readonly get: (
+    runtime: ElizaRuntimeLike,
+    message: ElizaMemoryLike,
+    state?: ElizaStateLike,
+  ) => Promise<ElizaProviderResult>
+}
+
+export interface ElizaAction {
+  readonly name: OpenScouterActionName
+  readonly similes: readonly string[]
+  readonly description: string
+  readonly validate: (
+    runtime: ElizaRuntimeLike,
+    message: ElizaMemoryLike,
+    state?: ElizaStateLike,
+  ) => Promise<boolean>
+  readonly handler: (
+    runtime: ElizaRuntimeLike,
+    message: ElizaMemoryLike,
+    state?: ElizaStateLike,
+    options?: Readonly<Record<string, unknown>>,
+  ) => Promise<ElizaActionResult>
+}
+
+export interface ElizaPlugin {
+  readonly name: string
+  readonly description: string
+  readonly version: string
+  readonly providers: readonly ElizaProvider[]
+  readonly actions: readonly ElizaAction[]
+}
+
+export interface AgentBridgeHandle {
+  requestQuote(
+    conversation: TelegramConversationId,
+    eventId: string,
+  ): BridgeEventResponseDto!AgentBridgeError
+  queryStatus(
+    conversation: TelegramConversationId,
+    eventId: string,
+    actionId: ActionId,
+  ): BridgeEventResponseDto!AgentBridgeError
+  readPolicySummary(
+    conversation: TelegramConversationId,
+  ): { readonly policyVersion: string; readonly caps: StewardPolicyCaps }!AgentBridgeError
+}
+
+export service AgentBridgePort: AgentBridgeHandle {
+  static readonly key = "@open-scouter/core/AgentBridgePort"
+}
+
+export interface MarketResearchHandle {
+  getTokenSnapshot(queryOrMint: string): MarketTokenSnapshot!MarketResearchError
+  getProtocolTvl(slug: string): ProtocolTvlSnapshot!MarketResearchError
+  getPortfolioSnapshot(
+    wallet: WalletAddress,
+    mode?: "offline-fixture" | "live-rpc",
+  ): PortfolioSnapshot!MarketResearchError
+}
+
+export service MarketResearchPort: MarketResearchHandle {
+  static readonly key = "@open-scouter/core/MarketResearchPort"
+}

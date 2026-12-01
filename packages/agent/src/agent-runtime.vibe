@@ -1,0 +1,169 @@
+// spec/agent/index.md, "Bounded turn lifecycle, sender authorization, receipt gating, and crash recovery"
+import * as AgentSpec from "../gen/agent.effect.vibe"
+
+export interface AgentRuntimeSnapshot {
+  readonly state: AgentSpec.AgentState
+  readonly lastOutput: readonly AgentSpec.AgentEffect[]
+}
+
+export interface AgentRuntimeDispatchResult {
+  readonly outcome: "accepted" | "refused"
+  readonly state: AgentSpec.AgentState
+  readonly out: readonly AgentSpec.AgentEffect[]
+}
+
+export interface AgentRuntimeHandle {
+  reset(): void!!
+  getState(key: string): AgentSpec.AgentState!!
+  getModelSeen(key: string): AgentSpec.ModelSeen!!
+  getLastOutput(key: string): readonly AgentSpec.AgentEffect[]!!
+  dispatch(
+    key: string,
+    event: AgentSpec.Event,
+    by: AgentSpec.Actor,
+  ): AgentRuntimeDispatchResult!!
+  receive(
+    key: string,
+    rawEvent: unknown,
+    rawBy: unknown,
+  ): AgentRuntimeDispatchResult!!
+  snapshotAll(): Readonly<Record<string, AgentRuntimeSnapshot>>!!
+}
+
+export service OpenScouterAgentRuntime: AgentRuntimeHandle {
+  static readonly key = "@open-scouter/agent/OpenScouterAgentRuntime"
+}
+
+interface StoredEntityMachine {
+  readonly machine: AgentSpec.Machine.Shape
+  lastOutput: readonly AgentSpec.AgentEffect[]
+}
+
+export function makeOpenScouterAgentRuntimeLayer(
+  initialState: AgentSpec.AgentState = AgentSpec.initial,
+) {
+  return Layer.effect(
+    OpenScouterAgentRuntime,
+    effect {
+      const stateRef = try Ref.make(new Map<string, AgentSpec.AgentState>())
+      const machines = new Map<string, StoredEntityMachine>()
+
+      effect function getOrCreate(key: string): StoredEntityMachine!! {
+        const existing = machines.get(key)
+        if (existing !== undefined) {
+          return existing
+        }
+        const machine = try AgentSpec.machineOver(
+          effect () => {
+            const currentMap = try Ref.get(stateRef)
+            return currentMap.get(key) ?? initialState
+          },
+          effect (next: AgentSpec.AgentState) => {
+            try Ref.update(stateRef, (currentMap) => {
+              const updated = new Map(currentMap)
+              updated.set(key, next)
+              return updated
+            })
+          },
+        )
+        const entry: StoredEntityMachine = {
+          machine,
+          lastOutput: [],
+        }
+        machines.set(key, entry)
+        return entry
+      }
+
+      effect function reset(): void!! {
+        machines.clear()
+        try Ref.set(stateRef, new Map<string, AgentSpec.AgentState>())
+      }
+
+      effect function getState(key: string): AgentSpec.AgentState!! {
+        const entry = try getOrCreate(key)
+        return try entry.machine.get()
+      }
+
+      effect function getModelSeen(key: string): AgentSpec.ModelSeen!! {
+        const state = try getState(key)
+        return AgentSpec.modelSeen(state)
+      }
+
+      effect function getLastOutput(key: string): readonly AgentSpec.AgentEffect[]!! {
+        const entry = try getOrCreate(key)
+        return [...entry.lastOutput]
+      }
+
+      effect function dispatch(
+        key: string,
+        event: AgentSpec.Event,
+        by: AgentSpec.Actor,
+      ): AgentRuntimeDispatchResult!! {
+        const entry = try getOrCreate(key)
+        return effect {
+          const stepped = try entry.machine.send(event, by)
+          entry.lastOutput = [...stepped.out]
+          return {
+            outcome: "accepted" as const,
+            state: stepped.state,
+            out: [...stepped.out],
+          }
+        } catch (rejected) => {
+          entry.lastOutput = []
+          return {
+            outcome: "refused" as const,
+            state: rejected.state,
+            out: [],
+          }
+        }
+      }
+
+      effect function receive(
+        key: string,
+        rawEvent: unknown,
+        rawBy: unknown,
+      ): AgentRuntimeDispatchResult!! {
+        const entry = try getOrCreate(key)
+        const current = try entry.machine.get()
+        return effect {
+          const sender = try AgentSpec.decodeSender(rawBy)
+          const stepped = try entry.machine.receive(rawEvent, sender)
+          entry.lastOutput = [...stepped.out]
+          return {
+            outcome: "accepted" as const,
+            state: stepped.state,
+            out: [...stepped.out],
+          }
+        } catch (_err) => {
+          entry.lastOutput = []
+          return {
+            outcome: "refused" as const,
+            state: current,
+            out: [],
+          }
+        }
+      }
+
+      effect function snapshotAll(): Readonly<Record<string, AgentRuntimeSnapshot>>!! {
+        const out: Record<string, AgentRuntimeSnapshot> = {}
+        for (const [key, entry] of machines.entries()) {
+          out[key] = {
+            state: try entry.machine.get(),
+            lastOutput: [...entry.lastOutput],
+          }
+        }
+        return out
+      }
+
+      return {
+        reset,
+        getState,
+        getModelSeen,
+        getLastOutput,
+        dispatch,
+        receive,
+        snapshotAll,
+      }
+    },
+  )
+}

@@ -1,0 +1,326 @@
+import type {
+  ActionId,
+  ActionStateName,
+  ChatChannel,
+  MessageDigest,
+  NetworkName,
+  PlanId,
+  SwapDirectionName,
+  WalletAddress,
+} from "./brand.vibe"
+import type {
+  CustodyMode,
+  PolicyAuditEvent,
+  StewardPolicyCaps,
+  StewardPolicyRule,
+  StewardWalletStatus,
+} from "./policy.vibe"
+
+export interface ApiErrorDto {
+  readonly code: string
+  readonly message: string
+  readonly request_id: string
+}
+
+export interface FixtureConfigDto {
+  readonly input_asset: string
+  readonly output_asset: string
+  readonly input_amount: string
+  readonly slippage_bps: number
+  readonly direction: SwapDirectionName
+  readonly browser_identity_namespace: string
+  readonly custody: CustodyMode
+}
+
+export interface ChallengeRequestDto {
+  readonly wallet: string
+}
+
+export interface ChallengeResponseDto {
+  readonly nonce: string
+  readonly message: string
+}
+
+export interface SessionCreateRequestDto {
+  readonly nonce: string
+  readonly signature: string
+}
+
+export interface SessionCreateResponseDto {
+  readonly wallet: WalletAddress
+  readonly session_token: string
+}
+
+export interface AgentWalletResponseDto {
+  readonly signer: WalletAddress
+  readonly owner: WalletAddress
+  readonly custody: CustodyMode
+  readonly status: StewardWalletStatus
+  readonly created: boolean
+}
+
+export interface CustodyPolicyResponseDto {
+  readonly owner: WalletAddress
+  readonly signer: WalletAddress | null
+  readonly custody: CustodyMode
+  readonly policy_version: string
+  readonly caps: StewardPolicyCaps
+  readonly recent_events: readonly PolicyAuditEvent[]
+}
+
+export interface CustodyPolicyUpdateRequestDto {
+  readonly caps: StewardPolicyCaps
+}
+
+export interface CustodyPoliciesResponseDto {
+  readonly owner: WalletAddress
+  readonly policy_version: string
+  readonly rules: readonly StewardPolicyRule[]
+}
+
+export interface CustodyPoliciesUpdateRequestDto {
+  readonly rules: readonly StewardPolicyRule[]
+}
+
+export interface PairingCodeRequestDto {
+  readonly channel: ChatChannel
+}
+
+export interface PairingCodeResponseDto {
+  readonly command: string
+  readonly expires_at: string
+}
+
+export interface SwapIntentDto {
+  readonly input_asset: string
+  readonly output_asset: string
+  readonly input_amount: string
+  readonly slippage_bps: number
+}
+
+export interface SwapPlanCreateRequestDto extends SwapIntentDto {
+  readonly wallet: string
+  readonly network: NetworkName
+  readonly idempotency_key: string
+}
+
+export interface FeeBreakdownDto {
+  readonly base_lamports: string
+  readonly priority_lamports: string
+  readonly venue_surcharge_lamports: string
+  readonly wrapped_sol_rent_locked_lamports: string
+  readonly wrapped_sol_rent_refund_lamports: string
+}
+
+export interface AccountChangeDto {
+  readonly address: string
+  readonly change: "close"
+  readonly refund_wallet: string
+}
+
+export interface SimulationSummaryDto {
+  readonly slot: number
+  readonly result: "passed"
+  readonly output: string
+  readonly wallet_sol_delta: string
+  readonly wallet_usdc_delta: string
+  readonly fee_lamports: string
+  readonly fee_breakdown: FeeBreakdownDto
+  readonly account_changes: readonly AccountChangeDto[]
+  readonly message_sha256: MessageDigest
+}
+
+export interface SwapPlanReviewDto extends SwapIntentDto {
+  readonly plan_id: PlanId
+  readonly wallet: WalletAddress
+  readonly network: NetworkName
+  readonly venue: string
+  readonly expected_output: string
+  readonly quoted_output: string
+  readonly minimum_output: string
+  readonly fee_lamports: string
+  readonly fee_breakdown: FeeBreakdownDto
+  readonly expires_at: string
+  readonly recent_blockhash: string
+  readonly last_valid_block_height: number
+  readonly message_bytes: string
+  readonly message_sha256: MessageDigest
+  readonly policy_version: string
+  readonly simulation: SimulationSummaryDto
+  readonly signer: WalletAddress
+  readonly custody: CustodyMode
+}
+
+export interface SwapPlanApproveRequestDto {
+  readonly idempotency_key: string
+  readonly message_sha256: string
+}
+
+export interface SwapActionReceiptDto {
+  readonly output: string
+  readonly wallet_usdc_delta: string
+  readonly wallet_sol_delta: string
+  readonly signature: string
+  readonly network: NetworkName
+  readonly slot: number
+  readonly commitment: "finalized"
+  readonly execution_result: "success" | "failed"
+  readonly fee_lamports: string
+  readonly observed_at: string
+  readonly transaction_evidence: string
+  readonly observed_wallet_deltas: {
+    readonly SOL: string
+    readonly USDC: string
+  }
+  readonly network_fee: {
+    readonly asset: "SOL"
+    readonly lamports: string
+  }
+  readonly chain_error?: string
+}
+
+export interface SwapActionDto {
+  readonly id: ActionId
+  readonly action_id: ActionId
+  readonly plan_id: PlanId
+  readonly wallet: WalletAddress
+  readonly signature: string
+  readonly state: ActionStateName
+  readonly updated_at: string
+  readonly receipt: SwapActionReceiptDto | null
+}
+
+export interface ActionHistoryResponseDto {
+  readonly actions: readonly SwapActionDto[]
+  readonly next_cursor: ActionId | null
+}
+
+export interface BridgeEventRequestDto {
+  readonly channel: ChatChannel
+  readonly conversation: string
+  readonly event_id: string
+  readonly text: string
+}
+
+export interface BridgeEventResponseDto {
+  readonly text: string | null
+  readonly plan_id?: PlanId
+  readonly action_id?: ActionId
+}
+
+export interface AccountInfoDto {
+  readonly userId: string
+  readonly organizationId: string
+  readonly telegramId: string
+  readonly username: string | null
+  readonly name: string
+  readonly mode: "free-local"
+  readonly fundingEnabled: false
+}
+
+export interface LoginBeginRequestDto {
+  readonly linkToken: string
+  readonly browserSecret: string
+}
+
+export interface LoginBeginResponseDto {
+  readonly code: string
+  readonly expiresAt: number
+}
+
+export interface LoginExchangeRequestDto {
+  readonly browserSecret: string
+}
+
+export type LoginExchangeResponseDto =
+  | { readonly pending: true }
+  | { readonly token: string }
+
+export interface LogoutResponseDto {
+  readonly ok: true
+}
+
+export interface NlSwapIntent {
+  readonly direction: SwapDirectionName
+  readonly inputMint: string
+  readonly outputMint: string
+  readonly inputAmountAtomic: string
+  readonly inputDisplay: string
+  readonly slippageBps: number
+  readonly venue: "jupiter-orca-whirlpool"
+}
+
+export type NlSwapParseResult =
+  | { readonly status: "ready"; readonly intent: NlSwapIntent }
+  | { readonly status: "clarify"; readonly question: string; readonly missingFields: readonly string[] }
+  | { readonly status: "rejected"; readonly reason: string }
+
+export interface NlSwapPlanRequest {
+  readonly text: string
+  readonly mode?: "offline-fixture" | "live-quote"
+}
+
+export interface LiveQuotePreviewDto {
+  readonly inputMint: string
+  readonly outputMint: string
+  readonly inputAmountAtomic: string
+  readonly quotedOutputAtomic: string
+  readonly minimumOutputAtomic: string
+  readonly slippageBps: number
+  readonly venue: "jupiter-orca-whirlpool"
+  readonly mainnetSendEnabled: false
+  readonly fetchedAt: string
+}
+
+export interface NlSwapPlanResponse {
+  readonly parse: NlSwapParseResult
+  readonly mode: "offline-fixture" | "live-quote"
+  readonly plan?: SwapPlanReviewDto
+  readonly liveQuote?: LiveQuotePreviewDto
+}
+
+export type MarketDataSource = "dexscreener" | "birdeye" | "defillama"
+
+export interface MarketTokenSnapshot {
+  readonly mint: string
+  readonly symbol: string
+  readonly name: string
+  readonly priceUsd: number
+  readonly priceChange24hPct: number | null
+  readonly volume24hUsd: number | null
+  readonly liquidityUsd: number | null
+  readonly fdvUsd: number | null
+  readonly topPool: string | null
+  readonly source: MarketDataSource
+  readonly fetchedAt: string
+  readonly coverageLimit: string | null
+}
+
+export interface ProtocolTvlSnapshot {
+  readonly slug: string
+  readonly name: string
+  readonly tvlUsd: number
+  readonly change1dPct: number | null
+  readonly chains: readonly string[]
+  readonly source: "defillama"
+  readonly fetchedAt: string
+}
+
+export interface PortfolioBalanceItem {
+  readonly mint: string
+  readonly symbol: string
+  readonly amountAtomic: string
+  readonly uiAmount: string
+  readonly priceUsd: number | null
+  readonly valueUsd: number | null
+}
+
+export interface PortfolioSnapshot {
+  readonly wallet: WalletAddress
+  readonly mode: "offline-fixture" | "live-rpc"
+  readonly solBalanceLamports: string
+  readonly tokens: readonly PortfolioBalanceItem[]
+  readonly totalValueUsd: number | null
+  readonly fetchedAt: string
+  readonly coverageNote: string | null
+}

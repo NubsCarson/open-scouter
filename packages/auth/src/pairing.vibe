@@ -1,0 +1,338 @@
+import {
+  AuthError,
+  type ChatChannel,
+  type CoreSpec,
+  type PairingCodeResponseDto,
+  type WalletAddress,
+} from "@open-scouter/core"
+import * as PairingSpec from "../gen/auth__pairing.effect.vibe"
+import { generatePairingToken, sha256Hex } from "./crypto.ts"
+import type { AuthStore } from "./store.ts"
+
+const TELEGRAM_CONV_RE = /^[0-9]+:[1-9][0-9]*$/
+const TELEGRAM_MSG_ID_RE = /^[1-9][0-9]{0,15}$/
+const PAIRING_TTL_SECONDS = PairingSpec.pairingCodeTtlSeconds
+
+export interface TelegramPairingMetadata {
+  readonly forwarded?: boolean
+  readonly viaBot?: boolean
+  readonly fromBot?: boolean
+  readonly chatType?: string
+  readonly senderId?: number
+  readonly messageDateSeconds?: number
+  readonly acceptAfterSeconds?: number
+}
+
+export interface PairingConsumeResult {
+  readonly paired: boolean
+  readonly text: string | null
+  readonly recovered?: boolean
+}
+
+export interface TelegramMessageAdmissionInput {
+  readonly botId: number
+  readonly chatId: number
+  readonly senderId: number
+  readonly messageId: number
+  readonly fromBot: boolean
+  readonly chatType?: string
+}
+
+export interface PairingServiceConfig {
+  readonly store: AuthStore
+  readonly now?: () => number
+}
+
+export interface PairingService {
+  createPairingCode(wallet: WalletAddress, channel: ChatChannel): PairingCodeResponseDto!AuthError
+  consumePairingCommand(
+    channel: ChatChannel,
+    conversation: string,
+    eventId: string,
+    command: string,
+    metadata?: TelegramPairingMetadata,
+  ): PairingConsumeResult!AuthError
+  resolveLinkedWallet(channel: ChatChannel, conversation: string): (WalletAddress | null)!AuthError
+  admitTelegramMessage(input: TelegramMessageAdmissionInput): boolean!AuthError
+  getTelegramPairingWatermark(conversation: string): (number | null)!AuthError
+}
+
+function asAuthError(code: AuthError["code"], error: unknown, fallback: string): AuthError {
+  return new AuthError({
+    code,
+    message: error instanceof Error ? error.message : fallback,
+  })
+}
+
+function parseTelegramConversation(conversation: string): { readonly botId: number; readonly chatId: number } | null {
+  if (!TELEGRAM_CONV_RE.test(conversation)) return null
+  const sep = conversation.indexOf(":")
+  const botId = Number(conversation.slice(0, sep))
+  const chatId = Number(conversation.slice(sep + 1))
+  if (!Number.isSafeInteger(botId) || botId <= 0 || !Number.isSafeInteger(chatId) || chatId <= 0) {
+    return null
+  }
+  return { botId, chatId }
+}
+
+function telegramMetadataAllowed(
+  chatId: number,
+  metadata?: TelegramPairingMetadata,
+): boolean {
+  if (!metadata) return true
+  if (metadata.forwarded === true) return false
+  if (metadata.viaBot === true || metadata.fromBot === true) return false
+  if (metadata.chatType !== undefined && metadata.chatType !== "private") return false
+  if (metadata.senderId !== undefined && metadata.senderId !== chatId) return false
+  if (
+    metadata.acceptAfterSeconds !== undefined &&
+    metadata.messageDateSeconds !== undefined &&
+    metadata.messageDateSeconds < metadata.acceptAfterSeconds
+  ) {
+    return false
+  }
+  return true
+}
+
+export function createPairingService(config: PairingServiceConfig): PairingService {
+  const nowMs = config.now ?? (() => Date.now())
+
+  effect function createPairingCode(
+    wallet: WalletAddress,
+    channel: ChatChannel,
+  ): PairingCodeResponseDto!AuthError {
+    if (channel !== "telegram" && channel !== "imessage") {
+      throw new AuthError({ code: "invalid_request", message: "Unknown channel" })
+    }
+    const nowSeconds = Math.floor(nowMs() / 1000)
+    const expiresAtSeconds = nowSeconds + PAIRING_TTL_SECONDS
+    const rawCode = try Effect.try({
+      try: () => generatePairingToken(),
+      catch: (error) => asAuthError("unavailable", error, "Failed generating pairing code"),
+    })
+    const codeDigest = try Effect.try({
+      try: () => sha256Hex(rawCode),
+      catch: (error) => asAuthError("unavailable", error, "Failed hashing pairing code"),
+    })
+    try Effect.try({
+      try: () =>
+        config.store.insertPairingCode({
+          digest: codeDigest,
+          wallet,
+          channel,
+          expiresAtSeconds,
+          nowSeconds,
+        }),
+      catch: (error) => asAuthError("unavailable", error, "Failed storing pairing code"),
+    })
+    return {
+      command: `/link ${rawCode}`,
+      expires_at: new Date(expiresAtSeconds * 1000).toISOString(),
+    }
+  }
+
+  effect function consumePairingCommand(
+    channel: ChatChannel,
+    conversation: string,
+    eventId: string,
+    command: string,
+    metadata?: TelegramPairingMetadata,
+  ): PairingConsumeResult!AuthError {
+    if (
+      (channel !== "telegram" && channel !== "imessage") ||
+      conversation.length === 0 ||
+      conversation.length > 128 ||
+      eventId.length === 0 ||
+      eventId.length > 128 ||
+      command.length === 0 ||
+      command.length > 128
+    ) {
+      throw new AuthError({ code: "invalid_request", message: "Invalid bridge event" })
+    }
+    if (!command.startsWith("/link ")) {
+      return { paired: false, text: null }
+    }
+
+    let telegramMessageId: number | undefined = undefined
+    if (channel === "telegram") {
+      const parsedConv = parseTelegramConversation(conversation)
+      if (parsedConv === null) {
+        throw new AuthError({
+          code: "invalid_request",
+          message: "Expected a Telegram bot and direct chat ID",
+        })
+      }
+      if (!TELEGRAM_MSG_ID_RE.test(eventId)) {
+        throw new AuthError({ code: "invalid_request", message: "Expected a Telegram message ID" })
+      }
+      telegramMessageId = Number(eventId)
+      if (!telegramMetadataAllowed(parsedConv.chatId, metadata)) {
+        return { paired: false, text: null }
+      }
+      const botPrefix = `${parsedConv.botId}:`
+      const existingTelegramLinks = try Effect.try({
+        try: () => config.store.listTelegramChatLinks(),
+        catch: (error) => asAuthError("unavailable", error, "Failed reading Telegram chat links"),
+      })
+      const boundElsewhere = existingTelegramLinks.some(
+        (row) => row.conversation.startsWith(botPrefix) && row.conversation !== conversation,
+      )
+      if (boundElsewhere) {
+        return { paired: false, text: null }
+      }
+    }
+
+    const nowSeconds = Math.floor(nowMs() / 1000)
+    const rawCode = command.slice(6).trim()
+    const codeDigest = try Effect.try({
+      try: () => sha256Hex(rawCode),
+      catch: (error) => asAuthError("unavailable", error, "Failed hashing pairing code"),
+    })
+    const pairing = try Effect.try({
+      try: () => config.store.getActivePairingCode(codeDigest, channel, nowSeconds),
+      catch: (error) => asAuthError("unavailable", error, "Failed reading pairing code"),
+    })
+    const existingLink = try Effect.try({
+      try: () => config.store.getChatLink(channel, conversation),
+      catch: (error) => asAuthError("unavailable", error, "Failed reading chat link"),
+    })
+
+    if (pairing === null) {
+      if (channel === "telegram" && existingLink !== null && telegramMessageId !== undefined) {
+        const watermark = try Effect.try({
+          try: () => config.store.getTelegramPairingWatermark(conversation),
+          catch: (error) => asAuthError("unavailable", error, "Failed reading pairing watermark"),
+        })
+        if (watermark !== null && watermark === telegramMessageId) {
+          return {
+            paired: true,
+            text: "Paired with the local Open Scouter review app.",
+            recovered: true,
+          }
+        }
+      }
+      return { paired: false, text: null }
+    }
+
+    if (existingLink !== null && existingLink.wallet !== pairing.wallet) {
+      return { paired: false, text: null }
+    }
+
+    try Effect.try({
+      try: () =>
+        config.store.commitPairingLink({
+          channel,
+          conversation,
+          wallet: pairing.wallet as WalletAddress,
+          codeDigest,
+          telegramMessageId,
+        }),
+      catch: (error) => asAuthError("unavailable", error, "Failed committing chat pairing"),
+    })
+    return {
+      paired: true,
+      text: "Paired with the local Open Scouter review app.",
+      recovered: false,
+    }
+  }
+
+  effect function resolveLinkedWallet(
+    channel: ChatChannel,
+    conversation: string,
+  ): (WalletAddress | null)!AuthError {
+    const link = try Effect.try({
+      try: () => config.store.getChatLink(channel, conversation),
+      catch: (error) => asAuthError("unavailable", error, "Failed reading chat link"),
+    })
+    return link === null ? null : (link.wallet as WalletAddress)
+  }
+
+  effect function admitTelegramMessage(
+    input: TelegramMessageAdmissionInput,
+  ): boolean!AuthError {
+    if (
+      input.fromBot ||
+      (input.chatType !== undefined && input.chatType !== "private") ||
+      !Number.isSafeInteger(input.botId) ||
+      input.botId <= 0 ||
+      !Number.isSafeInteger(input.chatId) ||
+      input.chatId <= 0 ||
+      input.senderId !== input.chatId ||
+      !Number.isSafeInteger(input.messageId) ||
+      input.messageId <= 0
+    ) {
+      return false
+    }
+    const conversation = `${input.botId}:${input.chatId}`
+    const link = try Effect.try({
+      try: () => config.store.getChatLink("telegram", conversation),
+      catch: (error) => asAuthError("unavailable", error, "Failed reading chat link"),
+    })
+    if (link === null) return false
+    const watermark = try Effect.try({
+      try: () => config.store.getTelegramPairingWatermark(conversation),
+      catch: (error) => asAuthError("unavailable", error, "Failed reading pairing watermark"),
+    })
+    if (watermark !== null && input.messageId < watermark) {
+      return false
+    }
+    return true
+  }
+
+  effect function getTelegramPairingWatermark(conversation: string): (number | null)!AuthError {
+    return try Effect.try({
+      try: () => config.store.getTelegramPairingWatermark(conversation),
+      catch: (error) => asAuthError("unavailable", error, "Failed reading pairing watermark"),
+    })
+  }
+
+  return {
+    createPairingCode,
+    consumePairingCommand,
+    resolveLinkedWallet,
+    admitTelegramMessage,
+    getTelegramPairingWatermark,
+  }
+}
+
+export interface PairingConformanceController {
+  reset(): void!!
+  dispatch(key: string, event: PairingSpec.Event, by: CoreSpec.Actor): ("accepted" | "refused")!!
+  receive(key: string, raw: unknown, by: unknown): ("accepted" | "refused")!!
+  observe(key: string): PairingSpec.PublicPairingView!!
+}
+
+export effect function createPairingConformanceController(): PairingConformanceController!! {
+  const states = new Map<string, PairingSpec.PairingState>()
+
+  function getState(key: string): PairingSpec.PairingState {
+    return states.get(key) ?? PairingSpec.initial
+  }
+
+  return {
+    effect reset() {
+      states.clear()
+    },
+    effect dispatch(key: string, event: PairingSpec.Event, by: CoreSpec.Actor) {
+      const current = getState(key)
+      return effect {
+        const next = try PairingSpec.apply(current, event, by)
+        states.set(key, next)
+        return "accepted" as const
+      } catch () => "refused" as const
+    },
+    effect receive(key: string, raw: unknown, by: unknown) {
+      const current = getState(key)
+      return effect {
+        const parsedEvent = try PairingSpec.decodeEvent(raw)
+        const parsedSender = try PairingSpec.decodeSender(by)
+        const next = try PairingSpec.apply(current, parsedEvent, parsedSender)
+        states.set(key, next)
+        return "accepted" as const
+      } catch () => "refused" as const
+    },
+    effect observe(key: string) {
+      return PairingSpec.publicPairingView(getState(key))
+    },
+  }
+}

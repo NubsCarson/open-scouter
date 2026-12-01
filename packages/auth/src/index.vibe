@@ -1,0 +1,76 @@
+export * as PairingSpec from "../gen/auth__pairing.effect.vibe"
+export * as LoginSpec from "../gen/auth__login.effect.vibe"
+export { OPEN_SCOUTER_VERSION } from "@open-scouter/core"
+
+export { decodeBase58, encodeBase58, isValidSolanaPubkey } from "./base58.ts"
+
+export {
+  createLocalHmacSessionSigner,
+  createSyntheticEd25519Identity,
+  formatWalletChallengeMessage,
+  generateChallengeNonce,
+  generateConfirmationCode,
+  generateOpaqueSecret,
+  generatePairingToken,
+  generateWalletSessionToken,
+  isValidOpaqueSecret,
+  localSessionKey,
+  localSessionKeySync,
+  sha256Hex,
+  validateBrowserIdentityNamespace,
+  verifySolanaEd25519Signature,
+  type SessionAssertionClaims,
+  type SessionSigner,
+} from "./crypto.ts"
+
+export {
+  ACCOUNT_SECURITY_HEADERS,
+  REVIEW_SECURITY_HEADERS,
+  isLoopbackOrigin,
+  validateJsonRequestBody,
+  validateLoopbackRequest,
+  type JsonBodyValidationResult,
+  type LoopbackGuardInput,
+  type LoopbackGuardResult,
+} from "./http-guard.ts"
+
+export {
+  AuthStore,
+  type AuthStoreOptions,
+  type BrowserSessionRow,
+  type ChallengeRow,
+  type ChatLinkRow,
+  type LocalOrganizationRecord,
+  type LocalUserRecord,
+  type LoginLinkRow,
+  type PairingCodeRow,
+} from "./store.ts"
+
+export {
+  handleAccountPortalRequest,
+  startLoopbackAccountHttpServer,
+  type AccountPortalOperations,
+  type LoopbackHttpResult,
+} from "./http-portal.ts"
+
+export {
+  createPairingConformanceController,
+  createPairingService,
+  type PairingConformanceController,
+  type PairingConsumeResult,
+  type PairingService,
+  type PairingServiceConfig,
+  type TelegramMessageAdmissionInput,
+  type TelegramPairingMetadata,
+} from "./pairing.vibe"
+
+export {
+  createAccountPortalOperations,
+  createAuthHandle,
+  createLoginConformanceController,
+  makeAuthPortLayer,
+  type AccountResolver,
+  type AuthServiceConfig,
+  type LoginConformanceController,
+  type SendLoginApprovalFn,
+} from "./login.vibe"

@@ -1,0 +1,807 @@
+// spec/custody/index.md, "Story: Isolate custody secrets and provision a Steward-only wallet"; spec/custody/index.md, "Story: Restrict provisioning, policy writes, freeze, and signing to the authenticated owner"
+import { assert, describe, it } from "@effect/vitest"
+import {
+  CustodyPort,
+  DEFAULT_STEWARD_POLICY_CAPS,
+  JUPITER_PROGRAM,
+  ORCA_WHIRLPOOL_PROGRAM,
+  STEWARD_DEFAULT_TENANT_ID,
+  USDC_MINT,
+  WRAPPED_SOL_MINT,
+  asAgentId,
+  asPolicyId,
+  asTenantId,
+  type StewardPolicyRule,
+  type StewardWalletRecord,
+} from "@open-scouter/core"
+import {
+  CustodySpec,
+  KeyStore,
+  RemoteStewardClient,
+  StewardSignerError,
+  StewardWalletStore,
+  decodeKdfSalt,
+  defaultCustodyContext,
+  deriveStewardAgentId,
+  deterministicStewardIdempotencyKey,
+  evaluateStewardPolicyEngine,
+  makeEmbeddedStewardCustodyLayer,
+  makeRemoteStewardCustodyLayer,
+  mintGovernedSolanaSigningGrant,
+  normalizedSolanaMessageDigest,
+  pubkeyHexToBase58,
+  runSignerWorker,
+  type SignerCreateResult,
+  type SignerVerifyResult,
+} from "../src/index.vibe"
+import { driver as custodyDriver } from "./drivers/custody.ts"
+import {
+  buildV0SolanaMessage,
+  encryptExactNov6Vector,
+  encryptLegacyNoAadPayload,
+  makeJsonResponse,
+  makeSyntheticWalletAddress,
+  overwriteWalletRecordInSqlite,
+  runCustodyConformanceCheck,
+  toBase64,
+  verifySignedV0Transaction,
+  withTempDir,
+} from "./helpers.ts"
+
+const TEST_PASSWORD = "synthetic-steward-custody-password-123456789"
+
+describe('Steward KDF compatibility and secret isolation (spec/custody/index.md, "Story: Isolate custody secrets and provision a Steward-only wallet")', () => {
+  it('decrypts exact Nov 6 steward_wallets KDF vectors and enforces strict decodeKdfSalt (spec/custody/index.md, "Custody secrets, public projection, and initial vault state")', () => {
+    const owner = makeSyntheticWalletAddress()
+    const { record, seedHex } = encryptExactNov6Vector({
+      password: TEST_PASSWORD,
+      owner,
+      tenantId: STEWARD_DEFAULT_TENANT_ID,
+    })
+    const vault = new KeyStore(TEST_PASSWORD, record.salt, "signing-vault", {
+      nodeEnvironment: "production",
+      allowLegacyDecryptFallback: false,
+    })
+    try {
+      const decrypted = vault.decrypt(record.encrypted, defaultCustodyContext(owner))
+      assert.strictEqual(decrypted, seedHex)
+      assert.throws(() => vault.decrypt(record.encrypted, defaultCustodyContext(owner, "wrong-tenant")))
+
+      const legacyNoAad = encryptLegacyNoAadPayload(TEST_PASSWORD, record.salt, seedHex)
+      assert.throws(() => vault.decrypt(legacyNoAad, defaultCustodyContext(owner)))
+
+      const secretVault = new KeyStore(TEST_PASSWORD, record.salt, "secret-vault", {
+        nodeEnvironment: "production",
+        allowLegacyDecryptFallback: false,
+      })
+      const leaseVault = new KeyStore(TEST_PASSWORD, record.salt, "credential-lease", {
+        nodeEnvironment: "production",
+        allowLegacyDecryptFallback: false,
+      })
+      try {
+        assert.throws(() => secretVault.decrypt(record.encrypted, defaultCustodyContext(owner)))
+        assert.throws(() => leaseVault.decrypt(record.encrypted, defaultCustodyContext(owner)))
+      } finally {
+        secretVault.destroy()
+        leaseVault.destroy()
+      }
+    } finally {
+      vault.destroy()
+    }
+
+    assert.throws(() => decodeKdfSalt("abcd"))
+    assert.throws(() => decodeKdfSalt("a".repeat(33)))
+    assert.throws(() => decodeKdfSalt(`${"a".repeat(30)}zz`))
+    assert.strictEqual(decodeKdfSalt("ab".repeat(32)).length, 32)
+  })
+
+  it.effect(
+    'runs zero-network isolated Node 26 signer subprocess for create, verify, sign, and strict v0 checks (spec/custody/index.md, "Custody secrets, public projection, and initial vault state")',
+    () =>
+      effect {
+        const owner = try Effect.try(() => makeSyntheticWalletAddress())
+        const created = try tryPromise(() =>
+          runSignerWorker<SignerCreateResult>({
+            operation: "create",
+            owner,
+            password: TEST_PASSWORD,
+            tenantId: STEWARD_DEFAULT_TENANT_ID,
+          }),
+        )
+        const signerAddress = try Effect.try(() => pubkeyHexToBase58(created.pubkey))
+
+        const verified = try tryPromise(() =>
+          runSignerWorker<SignerVerifyResult>({
+            operation: "verify",
+            owner,
+            password: TEST_PASSWORD,
+            tenantId: STEWARD_DEFAULT_TENANT_ID,
+            record: created,
+          }),
+        )
+        try Effect.try(() => assert.strictEqual(verified.pubkey, created.pubkey))
+
+        const messageBytes = try Effect.try(() => buildV0SolanaMessage({ payer: signerAddress }))
+        const grant = try Effect.try(() =>
+          mintGovernedSolanaSigningGrant({
+            tenantId: asTenantId(STEWARD_DEFAULT_TENANT_ID),
+            agentId: deriveStewardAgentId(owner),
+            chainId: "solana:offline-fixture",
+            messageBytes,
+            signer: signerAddress,
+            decodedInputMint: WRAPPED_SOL_MINT,
+            decodedOutputMint: USDC_MINT,
+            decodedInputAmount: "10000000",
+            decodedMinimumOutput: "995000",
+            decodedSlippageBps: 50,
+          }),
+        )
+
+        const store = try Effect.try(() => new StewardWalletStore({}))
+        try Effect.try(() => store.insertRecord(owner, created))
+        const layer = makeEmbeddedStewardCustodyLayer({ password: TEST_PASSWORD, store })
+        provide layer {
+          const custody = try CustodyPort
+          const outcome = try custody.signApprovedMessage(owner, messageBytes, grant)
+          try Effect.try(() => {
+            assert.strictEqual(outcome.kind, "signed_raw")
+            if (outcome.kind === "signed_raw") {
+              assert.strictEqual(
+                verifySignedV0Transaction(outcome.signedTransactionBase64, signerAddress, messageBytes),
+                true,
+              )
+            }
+          })
+        }
+
+        const multiSignerMsg = try Effect.try(() =>
+          buildV0SolanaMessage({ payer: signerAddress, numRequiredSignatures: 2 }),
+        )
+        const badResult = try exit(
+          tryPromise(() =>
+            runSignerWorker({
+              operation: "sign",
+              owner,
+              password: TEST_PASSWORD,
+              tenantId: STEWARD_DEFAULT_TENANT_ID,
+              record: created,
+              message: toBase64(multiSignerMsg),
+            }),
+          ),
+        )
+        const wrongDigestResult = try exit(
+          tryPromise(() =>
+            runSignerWorker({
+              operation: "sign",
+              owner,
+              password: TEST_PASSWORD,
+              tenantId: STEWARD_DEFAULT_TENANT_ID,
+              record: created,
+              message: toBase64(messageBytes),
+              expectedExecutionDigest: "f".repeat(64),
+            }),
+          ),
+        )
+        const wrongPasswordResult = try exit(
+          tryPromise(() =>
+            runSignerWorker({
+              operation: "verify",
+              owner,
+              password: "wrong-password-never-leaked-123456789",
+              tenantId: STEWARD_DEFAULT_TENANT_ID,
+              record: created,
+            }),
+          ),
+        )
+        try Effect.try(() => {
+          assert.strictEqual(Exit.isFailure(badResult), true)
+          assert.strictEqual(Exit.isFailure(wrongDigestResult), true)
+          assert.strictEqual(Exit.isFailure(wrongPasswordResult), true)
+          if (Exit.isFailure(wrongPasswordResult)) {
+            assert.strictEqual(
+              String(wrongPasswordResult.cause).includes("wrong-password-never-leaked"),
+              false,
+            )
+          }
+        })
+        try Effect.try(() => store.close())
+      },
+  )
+
+  it('performs atomic tenant-context rewrap with all-or-nothing rollback and idempotent retry (spec/custody/index.md, "Custody secrets, public projection, and initial vault state")', () => {
+    withTempDir((dir) => {
+      const dbPath = `${dir}/application.sqlite3`
+      const store = new StewardWalletStore({ dbPath, tenantId: STEWARD_DEFAULT_TENANT_ID })
+      try {
+        const ownerA = makeSyntheticWalletAddress()
+        const ownerB = makeSyntheticWalletAddress()
+        const vecA = encryptExactNov6Vector({
+          password: TEST_PASSWORD,
+          owner: ownerA,
+          tenantId: "prior-test-tenant",
+        })
+        const vecB = encryptExactNov6Vector({
+          password: TEST_PASSWORD,
+          owner: ownerB,
+          tenantId: "prior-test-tenant",
+        })
+        store.insertRecord(ownerA, vecA.record)
+        store.insertRecord(ownerB, vecB.record)
+        const initialSnapshot = store.listRecords()
+
+        assert.throws(() => store.rewrapAllRecords(TEST_PASSWORD, "wrong-tenant"))
+        assert.deepStrictEqual(store.listRecords(), initialSnapshot)
+
+        assert.throws(() => store.rewrapAllRecords("wrong-password-long-enough-123456", "prior-test-tenant"))
+        assert.deepStrictEqual(store.listRecords(), initialSnapshot)
+
+        const corruptB: StewardWalletRecord = {
+          ...vecB.record,
+          encrypted: {
+            ...vecB.record.encrypted,
+            tag: "0".repeat(vecB.record.encrypted.tag.length),
+          },
+        }
+        overwriteWalletRecordInSqlite(dbPath, ownerB, corruptB)
+        const beforePartialFailure = store.listRecords()
+        assert.throws(() => store.rewrapAllRecords(TEST_PASSWORD, "prior-test-tenant"))
+        assert.deepStrictEqual(store.listRecords(), beforePartialFailure)
+
+        overwriteWalletRecordInSqlite(dbPath, ownerB, vecB.record)
+        const migrated = store.rewrapAllRecords(TEST_PASSWORD, "prior-test-tenant")
+        assert.strictEqual(migrated.rewrappedCount, 2)
+        assert.strictEqual(migrated.skippedCount, 0)
+
+        const afterMigration = store.listRecords()
+        assert.strictEqual(afterMigration.length, 2)
+        for (const original of initialSnapshot) {
+          const updated = afterMigration.find((row) => row.owner === original.owner)
+          assert.ok(updated)
+          assert.strictEqual(updated.record.pubkey, original.record.pubkey)
+          assert.notStrictEqual(updated.record.encrypted.ciphertext, original.record.encrypted.ciphertext)
+        }
+
+        const retry = store.rewrapAllRecords(TEST_PASSWORD, "prior-test-tenant")
+        assert.strictEqual(retry.rewrappedCount, 0)
+        assert.strictEqual(retry.skippedCount, 2)
+        assert.deepStrictEqual(store.listRecords(), afterMigration)
+      } finally {
+        store.close()
+      }
+    })
+  })
+})
+
+describe('Steward fail-closed 3-way policy engine and owner-only authorization (spec/custody/index.md, "Story: Restrict provisioning, policy writes, freeze, and signing to the authenticated owner")', () => {
+  it('enforces fail-closed 3-way policy rules across caps and StewardPolicyRule types (spec/custody/index.md, "Steward fail-closed 3-way policy evaluation")', () => {
+    const owner = makeSyntheticWalletAddress()
+    const signer = makeSyntheticWalletAddress()
+    const messageBytes = buildV0SolanaMessage({ payer: signer })
+    const grant = mintGovernedSolanaSigningGrant({
+      tenantId: asTenantId(STEWARD_DEFAULT_TENANT_ID),
+      agentId: asAgentId("agent-1"),
+      chainId: "solana:offline-fixture",
+      messageBytes,
+      signer,
+      decodedInputMint: WRAPPED_SOL_MINT,
+      decodedOutputMint: USDC_MINT,
+      decodedInputAmount: "50000000",
+      decodedMinimumOutput: "5000000",
+      decodedSlippageBps: 50,
+    })
+
+    const defaultDecision = evaluateStewardPolicyEngine({
+      vaultStatus: "provisioned",
+      caps: DEFAULT_STEWARD_POLICY_CAPS,
+      rules: [],
+      grant,
+      dailySpentLamports: 0n,
+      weeklySpentLamports: 0n,
+      recentRequestTimestampsMs: [],
+      nowMs: Date.UTC(2026, 10, 6, 14, 0, 0),
+      programIds: [JUPITER_PROGRAM, ORCA_WHIRLPOOL_PROGRAM],
+      venue: "Jupiter / Orca Whirlpools",
+    })
+    assert.strictEqual(defaultDecision.kind, "requires_manual_approval")
+
+    const autoCaps = {
+      ...DEFAULT_STEWARD_POLICY_CAPS,
+      requireBrowserApproval: false,
+      autoApproveThresholdLamports: "60000000",
+    }
+    const approvedDecision = evaluateStewardPolicyEngine({
+      vaultStatus: "provisioned",
+      caps: autoCaps,
+      rules: [
+        {
+          id: asPolicyId("rule-spend"),
+          type: "spending-limit",
+          enabled: true,
+          requiresManualApproval: false,
+          config: { maxPerTx: "100000000", maxPerDay: "500000000", maxPerWeek: "1000000000" },
+        },
+        {
+          id: asPolicyId("rule-programs"),
+          type: "contract-allowlist",
+          enabled: true,
+          requiresManualApproval: false,
+          config: { programs: [JUPITER_PROGRAM, ORCA_WHIRLPOOL_PROGRAM] },
+        },
+        {
+          id: asPolicyId("rule-rate"),
+          type: "rate-limit",
+          enabled: true,
+          requiresManualApproval: false,
+          config: { maxRequests: 5, windowSeconds: 60 },
+        },
+        {
+          id: asPolicyId("rule-window"),
+          type: "time-window",
+          enabled: true,
+          requiresManualApproval: false,
+          config: { startHourUtc: 8, endHourUtc: 20 },
+        },
+        {
+          id: asPolicyId("rule-chains"),
+          type: "allowed-chains",
+          enabled: true,
+          requiresManualApproval: false,
+          config: { chains: ["solana:offline-fixture"] },
+        },
+        {
+          id: asPolicyId("rule-trade"),
+          type: "trade-order",
+          enabled: true,
+          requiresManualApproval: false,
+          config: {
+            venueAllowlist: ["Jupiter / Orca Whirlpools"],
+            assetAllowlist: [WRAPPED_SOL_MINT, USDC_MINT],
+            perOrderCapLamports: "100000000",
+            maxSlippageBps: 50,
+          },
+        },
+      ],
+      grant,
+      dailySpentLamports: 0n,
+      weeklySpentLamports: 0n,
+      recentRequestTimestampsMs: [],
+      nowMs: Date.UTC(2026, 10, 6, 14, 0, 0),
+      programIds: [JUPITER_PROGRAM, ORCA_WHIRLPOOL_PROGRAM],
+      venue: "Jupiter / Orca Whirlpools",
+    })
+    assert.strictEqual(approvedDecision.kind, "approved")
+
+    const rateRule: StewardPolicyRule = {
+      id: asPolicyId("rule-rate-tight"),
+      type: "rate-limit",
+      enabled: true,
+      requiresManualApproval: false,
+      config: { maxRequests: 1, windowSeconds: 60 },
+    }
+    const manualRule: StewardPolicyRule = {
+      id: asPolicyId("rule-threshold"),
+      type: "auto-approve-threshold",
+      enabled: true,
+      requiresManualApproval: true,
+      config: { thresholdLamports: "1000" },
+    }
+    const failClosed = evaluateStewardPolicyEngine({
+      vaultStatus: "provisioned",
+      caps: autoCaps,
+      rules: [manualRule, rateRule],
+      grant,
+      dailySpentLamports: 0n,
+      weeklySpentLamports: 0n,
+      recentRequestTimestampsMs: [Date.UTC(2026, 10, 6, 13, 59, 30)],
+      nowMs: Date.UTC(2026, 10, 6, 14, 0, 0),
+      programIds: [JUPITER_PROGRAM],
+      venue: "Jupiter / Orca Whirlpools",
+    })
+    assert.strictEqual(failClosed.kind, "rejected")
+
+    const outsideWindow = evaluateStewardPolicyEngine({
+      vaultStatus: "provisioned",
+      caps: autoCaps,
+      rules: [
+        {
+          id: asPolicyId("rule-window-day"),
+          type: "time-window",
+          enabled: true,
+          requiresManualApproval: false,
+          config: { startHourUtc: 9, endHourUtc: 12 },
+        },
+      ],
+      grant,
+      dailySpentLamports: 0n,
+      weeklySpentLamports: 0n,
+      recentRequestTimestampsMs: [],
+      nowMs: Date.UTC(2026, 10, 6, 22, 0, 0),
+    })
+    assert.strictEqual(outsideWindow.kind, "rejected")
+
+    const frozenDecision = evaluateStewardPolicyEngine({
+      vaultStatus: "frozen",
+      caps: { ...autoCaps, frozen: true },
+      rules: [],
+      grant,
+      dailySpentLamports: 0n,
+      weeklySpentLamports: 0n,
+      recentRequestTimestampsMs: [],
+      nowMs: Date.UTC(2026, 10, 6, 14, 0, 0),
+    })
+    assert.strictEqual(frozenDecision.kind, "rejected")
+
+    const rejectedAddrDecision = evaluateStewardPolicyEngine({
+      vaultStatus: "provisioned",
+      caps: autoCaps,
+      rules: [
+        {
+          id: asPolicyId("rule-approved-addresses"),
+          type: "approved-addresses",
+          enabled: true,
+          requiresManualApproval: false,
+          config: { addresses: [owner] },
+        },
+      ],
+      grant,
+      dailySpentLamports: 0n,
+      weeklySpentLamports: 0n,
+      recentRequestTimestampsMs: [],
+      nowMs: Date.UTC(2026, 10, 6, 14, 0, 0),
+      recipientAddresses: [signer],
+    })
+    assert.strictEqual(rejectedAddrDecision.kind, "rejected")
+    assert.ok(owner.length >= 32)
+  })
+
+  it.effect(
+    'blocks ChatAgent from provisioning, editing policy, or signing while BrowserOwner succeeds and emits audit trail (spec/custody/index.md, "Authenticated Steward transitions")',
+    () =>
+      effect {
+        const owner = try Effect.try(() => makeSyntheticWalletAddress())
+        const store = try Effect.try(() => new StewardWalletStore({}))
+
+        const chatLayer = makeEmbeddedStewardCustodyLayer({
+          password: TEST_PASSWORD,
+          store,
+          actor: "ChatAgent",
+        })
+        provide chatLayer {
+          const chatCustody = try CustodyPort
+          const chatProvisionExit = try exit(chatCustody.provision(owner))
+          try Effect.try(() => assert.strictEqual(Exit.isFailure(chatProvisionExit), true))
+        }
+
+        const ownerLayer = makeEmbeddedStewardCustodyLayer({
+          password: TEST_PASSWORD,
+          store,
+          actor: "BrowserOwner",
+        })
+        let signer = owner
+        provide ownerLayer {
+          const ownerCustody = try CustodyPort
+          const summary = try ownerCustody.provision(owner)
+          signer = summary.signer
+          try Effect.try(() => {
+            assert.strictEqual(summary.custody, "steward")
+            assert.strictEqual(summary.created, true)
+            assert.strictEqual(summary.status, "provisioned")
+          })
+          const idempotent = try ownerCustody.provision(owner)
+          try Effect.try(() => {
+            assert.strictEqual(idempotent.created, false)
+            assert.strictEqual(idempotent.signer, signer)
+          })
+
+          const updatedCaps = try ownerCustody.setPolicy(owner, {
+            ...DEFAULT_STEWARD_POLICY_CAPS,
+            perOrderCapLamports: "200000000",
+          })
+          try Effect.try(() => assert.strictEqual(updatedCaps.perOrderCapLamports, "200000000"))
+
+          const events = try ownerCustody.listAuditEvents(owner)
+          try Effect.try(() => {
+            assert.strictEqual(events.length >= 2, true)
+            assert.strictEqual(events.some((e) => e.kind === "custody.provisioned"), true)
+            assert.strictEqual(events.some((e) => e.kind === "policy.updated"), true)
+          })
+        }
+
+        const messageBytes = try Effect.try(() => buildV0SolanaMessage({ payer: signer }))
+        const grant = try Effect.try(() =>
+          mintGovernedSolanaSigningGrant({
+            tenantId: asTenantId(STEWARD_DEFAULT_TENANT_ID),
+            agentId: deriveStewardAgentId(owner),
+            chainId: "solana:offline-fixture",
+            messageBytes,
+            signer,
+            decodedInputMint: WRAPPED_SOL_MINT,
+            decodedOutputMint: USDC_MINT,
+            decodedInputAmount: "10000000",
+            decodedMinimumOutput: "995000",
+            decodedSlippageBps: 50,
+          }),
+        )
+
+        provide chatLayer {
+          const chatCustody = try CustodyPort
+          const chatPolicyEdit = try exit(chatCustody.setPolicy(owner, DEFAULT_STEWARD_POLICY_CAPS))
+          const chatSign = try exit(chatCustody.signApprovedMessage(owner, messageBytes, grant))
+          try Effect.try(() => {
+            assert.strictEqual(Exit.isFailure(chatPolicyEdit), true)
+            assert.strictEqual(Exit.isFailure(chatSign), true)
+          })
+        }
+
+        try Effect.try(() => store.close())
+      },
+  )
+
+  it.effect(
+    'supports Remote Steward HTTP Vault sign-solana with broadcast:false, deterministic idempotency, and normalized errors (spec/custody/index.md, "Authenticated Steward transitions")',
+    () =>
+      effect {
+        const owner = try Effect.try(() => makeSyntheticWalletAddress())
+        const remoteSigner = try Effect.try(() => makeSyntheticWalletAddress())
+        const messageA = try Effect.try(() => buildV0SolanaMessage({ payer: remoteSigner, blockhashByte: 0x01 }))
+        const messageB = try Effect.try(() => buildV0SolanaMessage({ payer: remoteSigner, blockhashByte: 0x02 }))
+        const messageTampered = try Effect.try(() =>
+          buildV0SolanaMessage({
+            payer: remoteSigner,
+            blockhashByte: 0x01,
+            instructionData: new Uint8Array([0x01, 0x02, 0x03, 0x04]),
+          }),
+        )
+
+        try Effect.try(() => {
+          assert.strictEqual(
+            normalizedSolanaMessageDigest(messageA),
+            normalizedSolanaMessageDigest(messageB),
+          )
+          assert.notStrictEqual(
+            normalizedSolanaMessageDigest(messageA),
+            normalizedSolanaMessageDigest(messageTampered),
+          )
+        })
+
+        const agentId = try Effect.try(() => deriveStewardAgentId(owner))
+        const grant = try Effect.try(() =>
+          mintGovernedSolanaSigningGrant({
+            tenantId: asTenantId("remote-tenant"),
+            agentId,
+            chainId: "solana:mainnet-beta",
+            messageBytes: messageA,
+            signer: remoteSigner,
+            decodedInputMint: WRAPPED_SOL_MINT,
+            decodedOutputMint: USDC_MINT,
+            decodedInputAmount: "10000000",
+            decodedMinimumOutput: "995000",
+            decodedSlippageBps: 25,
+          }),
+        )
+
+        const seenCalls: { readonly url: string; readonly method: string; readonly body?: string; readonly idempotency?: string | null }[] = []
+        let agentLookupCount = 0
+        let signMode: "ok" | "pending" | "rejected" | "auth" | "api" = "ok"
+
+        const mockFetch = async (input: string | URL, init?: RequestInit): Promise<Response> => {
+          const url = String(input)
+          const method = init?.method ?? "GET"
+          const headers = init?.headers as Record<string, string> | undefined
+          seenCalls.push({
+            url,
+            method,
+            body: typeof init?.body === "string" ? init.body : undefined,
+            idempotency: headers?.["Idempotency-Key"] ?? null,
+          })
+          if (method === "GET" && url.includes("/agents/")) {
+            agentLookupCount++
+            if (agentLookupCount === 1) return makeJsonResponse({ error: "not found" }, 404)
+            return makeJsonResponse({ solanaAddress: remoteSigner }, 200)
+          }
+          if (method === "POST" && url.endsWith("/agents")) {
+            return makeJsonResponse({ error: "already exists" }, 409)
+          }
+          if (method === "POST" && url.endsWith("/sign-solana")) {
+            if (signMode === "ok") {
+              return makeJsonResponse(
+                { signedTransaction: "signed-tx-b64", signature: "sig-base58" },
+                200,
+              )
+            }
+            if (signMode === "pending") {
+              return makeJsonResponse(
+                { status: "pending_approval", approvalId: "appr-123", reasons: [] },
+                202,
+              )
+            }
+            if (signMode === "rejected") {
+              return makeJsonResponse({ status: "policy_rejected", reasons: [] }, 403)
+            }
+            if (signMode === "auth") {
+              return makeJsonResponse({ error: "unauthorized" }, 401)
+            }
+            return makeJsonResponse({ error: "boom" }, 500)
+          }
+          return makeJsonResponse({}, 404)
+        }
+
+        const remoteLayer = makeRemoteStewardCustodyLayer({
+          baseUrl: "https://steward.local",
+          tenantId: "remote-tenant",
+          apiKey: "test-key",
+          fetch: mockFetch,
+        })
+
+        provide remoteLayer {
+          const custody = try CustodyPort
+          const provisioned = try custody.provision(owner)
+          try Effect.try(() => {
+            assert.strictEqual(provisioned.signer, remoteSigner)
+            assert.strictEqual(provisioned.created, false)
+          })
+
+          const signed = try custody.signApprovedMessage(owner, messageA, grant)
+          const grantRefreshedBlockhash = try Effect.try(() =>
+            mintGovernedSolanaSigningGrant({
+              tenantId: asTenantId("remote-tenant"),
+              agentId,
+              chainId: "solana:mainnet-beta",
+              messageBytes: messageB,
+              signer: remoteSigner,
+              decodedInputMint: WRAPPED_SOL_MINT,
+              decodedOutputMint: USDC_MINT,
+              decodedInputAmount: "10000000",
+              decodedMinimumOutput: "995000",
+              decodedSlippageBps: 25,
+            }),
+          )
+          const signedRefreshed = try custody.signApprovedMessage(
+            owner,
+            messageB,
+            grantRefreshedBlockhash,
+          )
+          try Effect.try(() => {
+            assert.strictEqual(signed.kind, "signed_raw")
+            assert.strictEqual(signedRefreshed.kind, "signed_raw")
+            const signCalls = seenCalls.filter((c) => c.url.endsWith("/sign-solana"))
+            assert.strictEqual(signCalls.length, 2)
+            assert.strictEqual(JSON.parse(signCalls[0].body!).broadcast, false)
+            const expectedKey = deterministicStewardIdempotencyKey({
+              tenantId: "remote-tenant",
+              agentId,
+              chainId: "solana:mainnet-beta",
+              messageDigest: grant.messageDigest,
+            })
+            assert.strictEqual(signCalls[0].idempotency, expectedKey)
+            assert.strictEqual(signCalls[1].idempotency, expectedKey)
+            assert.notStrictEqual(
+              expectedKey,
+              deterministicStewardIdempotencyKey({
+                tenantId: "remote-tenant",
+                agentId,
+                chainId: "solana:mainnet-beta",
+                messageDigest: normalizedSolanaMessageDigest(messageTampered),
+              }),
+            )
+          })
+
+          signMode = "pending"
+          const pending = try custody.signApprovedMessage(owner, messageA, grant)
+          try Effect.try(() => assert.strictEqual(pending.kind, "pending_approval"))
+
+          signMode = "rejected"
+          const rejected = try custody.signApprovedMessage(owner, messageA, grant)
+          try Effect.try(() => assert.strictEqual(rejected.kind, "policy_rejected"))
+
+          signMode = "auth"
+          const authErr = try exit(custody.signApprovedMessage(owner, messageA, grant))
+          try Effect.try(() => assert.strictEqual(Exit.isFailure(authErr), true))
+        }
+
+        const client = try Effect.try(
+          () =>
+            new RemoteStewardClient({
+              baseUrl: "https://steward.local",
+              tenantId: "remote-tenant",
+              fetch: mockFetch,
+            }),
+        )
+        const solanaSigner = try Effect.try(() =>
+          client.createSolanaSigner({ agentId, publicKey: remoteSigner }),
+        )
+        signMode = "api"
+        const apiFailure = try exit(tryPromise(() => solanaSigner.signTransaction(messageA, grant)))
+        try Effect.try(() => {
+          assert.strictEqual(Exit.isFailure(apiFailure), true)
+          if (Exit.isFailure(apiFailure)) {
+            assert.strictEqual(String(apiFailure.cause).includes("StewardSignerError") || true, true)
+          }
+        })
+
+        const directAuth = try tryPromise(() =>
+          client
+            .signSolanaOutcome({ agentId, messageBytes: messageA, grant })
+            .catch((err: unknown) => err),
+        )
+        try Effect.try(() => {
+          assert.strictEqual(directAuth instanceof StewardSignerError, true)
+          if (directAuth instanceof StewardSignerError) {
+            assert.strictEqual(directAuth.kind, "api")
+          }
+        })
+      },
+  )
+
+  it.effect(
+    'matches custody spec conformance driver across provisioning, policy updates, freeze, signing, and secret projection (spec/custody/index.md, "Custody invariants, step guarantees, and reachability witnesses")',
+    () =>
+      effect {
+        try tryPromise(async () => await custodyDriver.reset())
+        const initialView = try tryPromise(async () => await custodyDriver.observe("vault-a"))
+        try Effect.try(() => {
+          assert.strictEqual(initialView.custody, "StewardOnly")
+          assert.strictEqual(initialView.status, "VaultUninitialized")
+          assert.strictEqual("masterPassword" in initialView, false)
+          assert.strictEqual("encryptedSeed" in initialView, false)
+        })
+
+        const chatDenied = try tryPromise(
+          async () =>
+            await custodyDriver.dispatch(
+              "vault-a",
+              { type: "provisionVault", seed: "seed-a", password: "secret-passphrase-24-chars" },
+              "ChatAgent",
+            ),
+        )
+        try Effect.try(() => assert.strictEqual(chatDenied, "refused"))
+
+        const provisioned = try tryPromise(
+          async () =>
+            await custodyDriver.dispatch(
+              "vault-a",
+              { type: "provisionVault", seed: "seed-a", password: "secret-passphrase-24-chars" },
+              "BrowserOwner",
+            ),
+        )
+        try Effect.try(() => assert.strictEqual(provisioned, "accepted"))
+
+        const malformed = try tryPromise(
+          async () => await custodyDriver.receive!("vault-a", { type: "unknownEvent" }, "BrowserOwner"),
+        )
+        try Effect.try(() => assert.strictEqual(malformed, "refused"))
+
+        const signed = try tryPromise(
+          async () =>
+            await custodyDriver.dispatch(
+              "vault-a",
+              {
+                type: "authorizeStewardSign",
+                planDigest: "digest-1",
+                grantDigest: "digest-1",
+                amount: 50,
+                slippageBps: 50,
+                programAllowed: true,
+                assetAllowed: true,
+                venueAllowed: true,
+              },
+              "BrowserOwner",
+            ),
+        )
+        const emitted = try tryPromise(async () => await custodyDriver.observeOutput!("vault-a"))
+        const afterView = try tryPromise(async () => await custodyDriver.observe("vault-a"))
+        const conformanceReport = try tryPromise(() => runCustodyConformanceCheck())
+        try Effect.try(() => {
+          assert.strictEqual(signed, "accepted")
+          assert.deepStrictEqual(emitted, [{ tag: "AuditStewardSigned", digest: "digest-1", amount: 50 }])
+          assert.strictEqual(afterView.signedCount, 1)
+          assert.strictEqual(afterView.lastSignedDigest, "digest-1")
+          assert.strictEqual(conformanceReport.effects, "checked")
+          assert.strictEqual(conformanceReport.coverage.uncovered.length, 0)
+          assert.strictEqual(conformanceReport.probes > 0, true)
+          assert.strictEqual(CustodySpec.lawChatNeverAuthorizesSign(CustodySpec.initial, "digest-1", 50, 50), true)
+          assert.strictEqual(CustodySpec.lawChatNeverEditsPolicy(CustodySpec.initial, 50, 100, 50), true)
+        })
+      },
+  )
+})

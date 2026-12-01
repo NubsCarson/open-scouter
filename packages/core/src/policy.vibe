@@ -1,0 +1,179 @@
+import {
+  ATA_PROGRAM,
+  COMPUTE_BUDGET_PROGRAM,
+  JUPITER_PROGRAM,
+  MEMO_PROGRAM,
+  ORCA_WHIRLPOOL_PROGRAM,
+  SYSTEM_PROGRAM,
+  TOKEN_PROGRAM,
+  USDC_MINT,
+  WRAPPED_SOL_MINT,
+  type AgentId,
+  type MessageDigest,
+  type PolicyId,
+  type TenantId,
+  type WalletAddress,
+} from "./brand.vibe"
+
+export type CustodyMode = "steward"
+export type StewardWalletStatus = "uninitialized" | "provisioned" | "frozen"
+export type StewardKeyDomain = "signing-vault" | "secret-vault" | "credential-lease"
+
+export interface EncryptedKeyPayload {
+  readonly ciphertext: string
+  readonly iv: string
+  readonly tag: string
+  readonly salt: string
+  readonly backend?: string
+  readonly wrappedDataKey?: string
+  readonly provider?: string
+  readonly keyId?: string
+}
+
+export interface StewardWalletRecord {
+  readonly pubkey: string
+  readonly salt: string
+  readonly encrypted: EncryptedKeyPayload
+}
+
+export interface StewardWalletSummary {
+  readonly owner: WalletAddress
+  readonly stewardAgentId: AgentId
+  readonly tenantId: TenantId
+  readonly signer: WalletAddress
+  readonly status: StewardWalletStatus
+  readonly custody: CustodyMode
+  readonly created: boolean
+}
+
+export type StewardPolicyType =
+  | "spending-limit"
+  | "auto-approve-threshold"
+  | "approved-addresses"
+  | "contract-allowlist"
+  | "rate-limit"
+  | "time-window"
+  | "allowed-chains"
+  | "trade-order"
+
+export interface StewardPolicyCaps {
+  readonly dailyCapLamports: string
+  readonly perOrderCapLamports: string
+  readonly maxSlippageBps: number
+  readonly autoApproveThresholdLamports: string
+  readonly allowedAssets: readonly string[]
+  readonly allowedVenues: readonly string[]
+  readonly allowedPrograms: readonly string[]
+  readonly requireBrowserApproval: boolean
+  readonly frozen: boolean
+}
+
+export interface StewardPolicyRule {
+  readonly id: PolicyId
+  readonly type: StewardPolicyType
+  readonly enabled: boolean
+  readonly requiresManualApproval: boolean
+  readonly config: Readonly<Record<string, unknown>>
+}
+
+export interface PolicyEvaluationReason {
+  readonly ruleId: string
+  readonly ruleType: StewardPolicyType
+  readonly passed: boolean
+  readonly requiresManualApproval: boolean
+  readonly detail: string
+}
+
+export type PolicyDecision =
+  | {
+      readonly kind: "approved"
+      readonly policyVersion: string
+      readonly reasons: readonly PolicyEvaluationReason[]
+    }
+  | {
+      readonly kind: "requires_manual_approval"
+      readonly policyVersion: string
+      readonly reasons: readonly PolicyEvaluationReason[]
+    }
+  | {
+      readonly kind: "rejected"
+      readonly policyVersion: string
+      readonly reasons: readonly PolicyEvaluationReason[]
+    }
+
+export type PolicyAuditEventKind =
+  | "policy.applied"
+  | "policy.denied"
+  | "policy.updated"
+  | "custody.provisioned"
+  | "custody.signed"
+
+export interface PolicyAuditEvent {
+  readonly id: string
+  readonly kind: PolicyAuditEventKind
+  readonly owner: WalletAddress
+  readonly signer: WalletAddress
+  readonly policyVersion: string
+  readonly requestHash: MessageDigest
+  readonly outcome: PolicyDecision["kind"]
+  readonly timestamp: string
+}
+
+export const GOVERNED_SOLANA_SIGNING_GRANT_BRAND: unique symbol = Symbol.for(
+  "open-scouter.governed-solana-signing-grant",
+)
+
+export interface GovernedSolanaSigningGrant {
+  readonly [GOVERNED_SOLANA_SIGNING_GRANT_BRAND]: true
+  readonly tenantId: TenantId
+  readonly agentId: AgentId
+  readonly chainId: string
+  readonly broadcast: false
+  readonly executionPayloadDigest: MessageDigest
+  readonly messageDigest: MessageDigest
+  readonly signer: WalletAddress
+  readonly decodedInputMint: string
+  readonly decodedOutputMint: string
+  readonly decodedInputAmount: string
+  readonly decodedMinimumOutput: string
+  readonly decodedSlippageBps: number
+}
+
+export type StewardSignOutcome =
+  | {
+      readonly kind: "signed_raw"
+      readonly signedTransactionBase64: string
+      readonly signature: string
+      readonly messageDigest: MessageDigest
+    }
+  | {
+      readonly kind: "pending_approval"
+      readonly approvalId: string
+      readonly messageDigest: MessageDigest
+      readonly reasons: readonly PolicyEvaluationReason[]
+    }
+  | {
+      readonly kind: "policy_rejected"
+      readonly messageDigest: MessageDigest
+      readonly reasons: readonly PolicyEvaluationReason[]
+    }
+
+export const DEFAULT_STEWARD_POLICY_CAPS: StewardPolicyCaps = {
+  dailyCapLamports: "1000000000",
+  perOrderCapLamports: "100000000",
+  maxSlippageBps: 50,
+  autoApproveThresholdLamports: "0",
+  allowedAssets: [WRAPPED_SOL_MINT, USDC_MINT],
+  allowedVenues: ["Jupiter / Orca Whirlpools"],
+  allowedPrograms: [
+    JUPITER_PROGRAM,
+    ORCA_WHIRLPOOL_PROGRAM,
+    SYSTEM_PROGRAM,
+    TOKEN_PROGRAM,
+    ATA_PROGRAM,
+    COMPUTE_BUDGET_PROGRAM,
+    MEMO_PROGRAM,
+  ],
+  requireBrowserApproval: true,
+  frozen: false,
+}

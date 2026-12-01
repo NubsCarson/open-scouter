@@ -1,0 +1,132 @@
+import {
+  AuthPort,
+  CustodyPort,
+  LedgerError,
+  LedgerPort,
+  SolanaChainPort,
+  type MarketResearchHandle,
+} from "@open-scouter/core"
+import type { LiveJupiterClient } from "@open-scouter/solana"
+import * as LedgerSpec from "../gen/ledger.effect.vibe"
+import {
+  createLoopbackHttpServer,
+  type LoopbackHttpOptions,
+  type LoopbackHttpServerHandle,
+  type LoopbackHttpPorts,
+} from "./http.ts"
+import { renderOpenScouterSkillMarkdown } from "./skill.ts"
+import {
+  bytesEqual,
+  chainJournalFromLocalChain,
+  chatScopeKey,
+  encodeBase64,
+  epochNowSeconds,
+  isExactFixtureIntent,
+  parseChatCommand,
+  randomActionId,
+  randomPlanId,
+  randomRequestId,
+  timingSafeStringEqual,
+  type ChainJournalAdapter,
+  type ChatCommandSelection,
+} from "./ledger-ops.ts"
+import {
+  ledgerLive,
+  makeLedgerHandle,
+  makeSqliteLedgerMachineSession,
+  type DurableLedgerMachineSession,
+  type LedgerServiceOptions,
+} from "./ledger-service.vibe"
+import {
+  LedgerDatabase,
+  formatActionDto,
+  formatUtcTimestamp,
+  inSqliteTransaction,
+  type StoredActionRow,
+  type StoredActionWithPlanRow,
+  type StoredChatEventRow,
+  type StoredPlanRow,
+  type StoredReceiptEvidence,
+} from "./store.ts"
+
+export { LedgerSpec }
+export { OPEN_SCOUTER_VERSION, POLICY_VERSION } from "@open-scouter/core"
+export {
+  LedgerDatabase,
+  bytesEqual,
+  chainJournalFromLocalChain,
+  chatScopeKey,
+  createLoopbackHttpServer,
+  encodeBase64,
+  epochNowSeconds,
+  formatActionDto,
+  formatUtcTimestamp,
+  inSqliteTransaction,
+  isExactFixtureIntent,
+  ledgerLive,
+  makeLedgerHandle,
+  makeSqliteLedgerMachineSession,
+  parseChatCommand,
+  randomActionId,
+  randomPlanId,
+  randomRequestId,
+  renderOpenScouterSkillMarkdown,
+  timingSafeStringEqual,
+  type ChainJournalAdapter,
+  type ChatCommandSelection,
+  type DurableLedgerMachineSession,
+  type LedgerServiceOptions,
+  type LoopbackHttpOptions,
+  type LoopbackHttpPorts,
+  type LoopbackHttpServerHandle,
+  type StoredActionRow,
+  type StoredActionWithPlanRow,
+  type StoredChatEventRow,
+  type StoredPlanRow,
+  type StoredReceiptEvidence,
+}
+
+export interface LoopbackServerConfig {
+  readonly port?: number
+  readonly browserIdentityNamespace?: string
+  readonly bridgeKey?: string
+  readonly db?: LedgerDatabase
+  readonly staticDir?: string
+  readonly market?: MarketResearchHandle
+  readonly liveJupiter?: LiveJupiterClient
+}
+
+export effect function startLoopbackHttpServer(config: LoopbackServerConfig = {}) {
+  const chain = try SolanaChainPort
+  const custody = try CustodyPort
+  const ledger = try LedgerPort
+  const auth = try AuthPort
+  return try acquireRelease(
+    tryPromise({
+      try: () =>
+        createLoopbackHttpServer({
+          port: config.port,
+          browserIdentityNamespace: config.browserIdentityNamespace,
+          bridgeKey: config.bridgeKey,
+          db: config.db,
+          staticDir: config.staticDir,
+          market: config.market,
+          liveJupiter: config.liveJupiter,
+          ports: {
+            chain,
+            custody,
+            ledger,
+            auth,
+            market: config.market,
+            liveJupiter: config.liveJupiter,
+          },
+        }),
+      catch: (error) =>
+        new LedgerError({
+          code: "unavailable",
+          message: error instanceof Error ? error.message : String(error),
+        }),
+    }),
+    (handle) => promise(() => handle.close()),
+  )
+}

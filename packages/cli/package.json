@@ -1,0 +1,31 @@
+{
+  "name": "@open-scouter/cli",
+  "version": "0.2.0",
+  "description": "Project CLI levers for Open Scouter: local runtime supervision, read-only state migration, custody checks, and verification.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "catalog:",
+    "@open-scouter/agent": "workspace:*",
+    "@open-scouter/auth": "workspace:*",
+    "@open-scouter/core": "workspace:*",
+    "@open-scouter/custody": "workspace:*",
+    "@open-scouter/ledger": "workspace:*",
+    "@open-scouter/solana": "workspace:*",
+    "effect": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "typescript": "catalog:",
+    "vibestack": "https://github.com/lalalune/vibestack/releases/download/v0.2.1/vibestack-0.2.1.tgz",
+    "vitest": "catalog:"
+  }
+}

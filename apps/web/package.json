@@ -1,0 +1,44 @@
+{
+  "name": "@open-scouter/web",
+  "version": "0.2.0",
+  "description": "Unified React workspace for Open Scouter combining Telegram account sign-in, Steward wallet policy, channel pairing, swap review, and receipts.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "vibelang --noEmit -p .",
+    "test": "vitest run",
+    "test:browser": "vitest run --project browser"
+  },
+  "dependencies": {
+    "@open-scouter/core": "workspace:*",
+    "@repo/design-system": "workspace:*",
+    "@repo/ui": "workspace:*",
+    "agent-deeplinks": "catalog:",
+    "effect": "catalog:",
+    "react": "catalog:",
+    "react-dom": "catalog:",
+    "vibelang-runtime": "catalog:"
+  },
+  "devDependencies": {
+    "@antithesishq/bombadil": "catalog:",
+    "@effect/vitest": "catalog:",
+    "@tailwindcss/vite": "catalog:",
+    "@types/node": "catalog:",
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "@vitejs/plugin-react": "catalog:",
+    "@vitest/browser-playwright": "catalog:",
+    "happy-dom": "catalog:",
+    "playwright": "catalog:",
+    "tailwindcss": "catalog:",
+    "typescript": "catalog:",
+    "vibelang": "catalog:",
+    "vibelang-vite": "catalog:",
+    "vibestack": "https://github.com/lalalune/vibestack/releases/download/v0.2.1/vibestack-0.2.1.tgz",
+    "vite": "catalog:",
+    "vitest": "catalog:"
+  }
+}

@@ -1,0 +1,573 @@
+// spec/auth/login.md, "Story: Confirm browser sign-in in Telegram and enforce permanent session revocation"
+import { assert, describe, it } from "@effect/vitest"
+import { AuthPort, parseTelegramUserId, type AuthHandle } from "@open-scouter/core"
+import {
+  ACCOUNT_SECURITY_HEADERS,
+  AuthStore,
+  LoginSpec,
+  createAccountPortalOperations,
+  createAuthHandle,
+  createSyntheticEd25519Identity,
+  generateOpaqueSecret,
+  localSessionKey,
+  makeAuthPortLayer,
+  startLoopbackAccountHttpServer,
+  validateBrowserIdentityNamespace,
+  validateLoopbackRequest,
+} from "../src/index.vibe"
+import { driver as loginDriver } from "./drivers/auth__login.ts"
+import {
+  extractHashToken,
+  fileModeOctal,
+  portalFetch,
+  rawGetFetch,
+  rawPostFetch,
+  runLoginConformanceCheck,
+  withTempStateDir,
+} from "./helpers.ts"
+
+describe('Telegram /login browser admission, Ed25519 sessions, and loopback hardening (spec/auth/login.md, "Story: Confirm browser sign-in in Telegram and enforce permanent session revocation")', () => {
+  it.effect(
+    'authenticates Ed25519 challenge-response sessions with SHA-256 digest-only SQLite storage and WAL+FULL durability (spec/auth/login.md, "Login secrets, lifecycle states, and public projection")',
+    () =>
+      effect {
+        try tryPromise(() =>
+          withTempStateDir(async (dir) => {
+            const dbPath = `${dir}/browser-auth.sqlite`
+            const store = new AuthStore({ dbPath })
+            try {
+              assert.strictEqual(String(store.getPragmaValue("journal_mode")).toLowerCase(), "wal")
+              assert.strictEqual(store.getPragmaValue("synchronous"), 2)
+              assert.strictEqual(fileModeOctal(dbPath), 0o600)
+
+              const signingKeyA = await localSessionKey(dir)
+              const signingKeyB = await localSessionKey(dir)
+              assert.strictEqual(signingKeyA, signingKeyB)
+              assert.strictEqual(signingKeyA.length, 43)
+              assert.strictEqual(fileModeOctal(`${dir}/browser-session-key`), 0o600)
+
+              assert.strictEqual(validateBrowserIdentityNamespace("open-scouter-owner"), "open-scouter-owner")
+              assert.throws(() => validateBrowserIdentityNamespace("Invalid_Namespace!"))
+
+              let nowMs = 1_730_000_000_000
+              const origin = "http://127.0.0.1:18785"
+              const layer = makeAuthPortLayer({
+                store,
+                origin,
+                signingKey: signingKeyA,
+                browserIdentityNamespace: "open-scouter-owner",
+                now: () => nowMs,
+              })
+
+              const ownerIdentity = createSyntheticEd25519Identity()
+              const otherIdentity = createSyntheticEd25519Identity()
+
+              const sessionToken = await runPromise(
+                effect {
+                  provide layer {
+                    const auth = try AuthPort
+                    const challenge = try auth.issueChallenge(ownerIdentity.wallet, origin)
+                    assert.ok(challenge.message.includes(`Origin: ${origin}`))
+                    assert.ok(challenge.message.includes(`Wallet: ${ownerIdentity.wallet}`))
+                    assert.ok(challenge.message.includes("Namespace: open-scouter-owner"))
+
+                    const wrongSig = try Effect.try(() => otherIdentity.signMessage(challenge.message))
+                    const badSign = try exit(auth.createSession(challenge.nonce, wrongSig, origin))
+                    assert.strictEqual(Exit.isFailure(badSign), true)
+
+                    const validSig = try Effect.try(() => ownerIdentity.signMessage(challenge.message))
+                    const wrongOrigin = try exit(
+                      auth.createSession(
+                        challenge.nonce,
+                        validSig,
+                        "http://127.0.0.1:19999",
+                      ),
+                    )
+                    assert.strictEqual(Exit.isFailure(wrongOrigin), true)
+
+                    const created = try auth.createSession(challenge.nonce, validSig, origin)
+                    assert.strictEqual(created.wallet, ownerIdentity.wallet)
+                    assert.strictEqual(`Bearer ${created.session_token}`.length, 54)
+
+                    const replay = try exit(auth.createSession(challenge.nonce, validSig, origin))
+                    assert.strictEqual(Exit.isFailure(replay), true)
+
+                    const authedWallet = try auth.authenticateBearer(
+                      `Bearer ${created.session_token}`,
+                      origin,
+                    )
+                    assert.strictEqual(authedWallet, ownerIdentity.wallet)
+
+                    const crossOriginAuth = try exit(
+                      auth.authenticateBearer(`Bearer ${created.session_token}`, "http://127.0.0.1:19999"),
+                    )
+                    assert.strictEqual(Exit.isFailure(crossOriginAuth), true)
+
+                    nowMs += 3_600_001
+                    const expiredAuth = try exit(
+                      auth.authenticateBearer(`Bearer ${created.session_token}`, origin),
+                    )
+                    assert.strictEqual(Exit.isFailure(expiredAuth), true)
+                    return created.session_token
+                  }
+                },
+              )
+
+              const storedDump = store.dumpAllStoredStrings().join("\n")
+              assert.strictEqual(storedDump.includes(sessionToken), false)
+            } finally {
+              store.close()
+            }
+          }),
+        )
+      },
+  )
+
+  it.effect(
+    'enforces full /login HTTP portal lifecycle, preview non-authority, concurrent exchange atomicity, expiry, denial, reissue revocation, delivery failure, restart survival, and suspended sign-out (spec/auth/login.md, "Login issuance, confirmation, exchange, revocation, and account status transitions")',
+    () =>
+      effect {
+        try tryPromise(() =>
+          withTempStateDir(async (dir) => {
+            const dbPath = `${dir}/browser-auth.sqlite`
+            const signingKey = await localSessionKey(dir)
+            let clock = 1_730_000_000_000
+            let failDelivery = false
+            let accountSuspended = false
+            const approvals: { readonly peer: string; readonly code: string; readonly approval: string }[] = []
+            let eventSeq = 0
+
+            const openPortal = async (port = 0) => {
+              const store = new AuthStore({ dbPath })
+              let authHandle: AuthHandle | null = null
+              const server = await startLoopbackAccountHttpServer((boundOrigin) => {
+                const handle = Effect.runSync(
+                  createAuthHandle({
+                    store,
+                    origin: boundOrigin,
+                    signingKey,
+                    now: () => clock,
+                    accountResolver: {
+                      resolveUser: (id) => {
+                        const user = store.findLocalUserById(id)
+                        return accountSuspended && user ? { ...user, is_active: false } : user
+                      },
+                      resolveOrganization: (id) => store.findLocalOrganizationById(id),
+                    },
+                    sendApproval: async (peer, code, approval) => {
+                      if (failDelivery) throw new Error("synthetic transport failure")
+                      approvals.push({ peer, code, approval })
+                    },
+                  }),
+                )
+                authHandle = handle
+                return createAccountPortalOperations(boundOrigin, handle)
+              }, port)
+              return {
+                origin: server.origin,
+                port: server.port,
+                store,
+                auth: authHandle!,
+                stop: async () => {
+                  await server.close()
+                  store.close()
+                },
+              }
+            }
+
+            let portal = await openPortal(0)
+            try {
+              const ownerAccount = portal.store.findOrCreateLocalAccount({
+                telegramId: "111",
+                displayName: "Synthetic user 111",
+                username: "owner111",
+              })
+              const otherAccount = portal.store.findOrCreateLocalAccount({
+                telegramId: "222",
+                displayName: "Synthetic user 222",
+                username: "other222",
+              })
+
+              const tgId = (raw: string) => {
+                const parsed = parseTelegramUserId(raw)
+                assert.ok(parsed)
+                return parsed
+              }
+
+              const issueLink = async (peer = "111", name = "Synthetic user 111") => {
+                const url = await runPromise(
+                  portal.auth.issueTelegramLoginLink(tgId(peer), String(++eventSeq), name),
+                )
+                assert.ok(url !== null)
+                return extractHashToken(url)
+              }
+
+              const beginFlow = async (peer = "111", name = "Synthetic user 111") => {
+                const linkToken = await issueLink(peer, name)
+                const browserSecret = generateOpaqueSecret()
+                const res = await portalFetch(portal.origin, "/api/login/begin", {
+                  linkToken,
+                  browserSecret,
+                })
+                assert.strictEqual(res.status, 200)
+                const body = res.json() as { readonly code: string; readonly expiresAt: number }
+                assert.match(body.code, /^[1-9][0-9]{5}$/)
+                return { linkToken, browserSecret, approval: approvals[approvals.length - 1].approval }
+              }
+
+              const firstLink = await issueLink()
+              const duplicateEvent = await runPromise(
+                portal.auth.issueTelegramLoginLink(tgId("111"), String(eventSeq), "Synthetic user 111"),
+              )
+              assert.strictEqual(duplicateEvent, null)
+
+              const preview = await rawGetFetch(`${portal.origin}/account#${firstLink}`)
+              assert.strictEqual(preview.status, 200)
+              assert.strictEqual(preview.headers.get("set-cookie"), null)
+              assert.strictEqual(preview.headers.get("cache-control"), ACCOUNT_SECURITY_HEADERS["Cache-Control"])
+              assert.strictEqual(
+                preview.headers.get("content-security-policy"),
+                ACCOUNT_SECURITY_HEADERS["Content-Security-Policy"],
+              )
+              assert.strictEqual(approvals.length, 0)
+
+              const bSecret = generateOpaqueSecret()
+              assert.strictEqual(
+                (await portalFetch(portal.origin, "/api/login/begin", { linkToken: firstLink, browserSecret: bSecret }))
+                  .status,
+                200,
+              )
+              assert.strictEqual(
+                (
+                  await portalFetch(portal.origin, "/api/login/begin", {
+                    linkToken: firstLink,
+                    browserSecret: generateOpaqueSecret(),
+                  })
+                ).status,
+                409,
+              )
+              assert.strictEqual(
+                (await portalFetch(portal.origin, "/api/login/exchange", { browserSecret: bSecret })).status,
+                202,
+              )
+
+              const approval = approvals[approvals.length - 1].approval
+              assert.strictEqual(
+                await runPromise(portal.auth.confirmTelegramLogin(tgId("222"), approval, true)),
+                false,
+              )
+              assert.strictEqual(
+                await runPromise(portal.auth.confirmTelegramLogin(tgId("111"), approval, true)),
+                true,
+              )
+              assert.strictEqual(
+                await runPromise(portal.auth.confirmTelegramLogin(tgId("111"), approval, true)),
+                false,
+              )
+
+              const raceReplies = await Promise.all([
+                portalFetch(portal.origin, "/api/login/exchange", { browserSecret: bSecret }),
+                portalFetch(portal.origin, "/api/login/exchange", { browserSecret: bSecret }),
+              ])
+              assert.deepStrictEqual(
+                raceReplies.map((r) => r.status).sort((a, b) => a - b),
+                [200, 409],
+              )
+              const winner = raceReplies.find((r) => r.status === 200)!
+              const { token } = winner.json() as { readonly token: string }
+
+              const storedDump = portal.store.dumpAllStoredStrings().join("\n")
+              assert.strictEqual(storedDump.includes(firstLink), false)
+              assert.strictEqual(storedDump.includes(bSecret), false)
+              assert.strictEqual(storedDump.includes(approval), false)
+              assert.strictEqual(storedDump.includes(token), false)
+
+              const accountRes = await portalFetch(portal.origin, "/api/account", undefined, token)
+              assert.strictEqual(accountRes.status, 200)
+              const account = accountRes.json() as {
+                readonly userId: string
+                readonly organizationId: string
+                readonly telegramId: string
+                readonly fundingEnabled: boolean
+              }
+              assert.strictEqual(account.userId, ownerAccount.user.id)
+              assert.strictEqual(account.organizationId, ownerAccount.organization.id)
+              assert.strictEqual(account.telegramId, "111")
+              assert.strictEqual(account.fundingEnabled, false)
+
+              assert.strictEqual(
+                (await portalFetch(portal.origin, "/api/account", undefined, token, "http://evil.invalid")).status,
+                403,
+              )
+              assert.strictEqual(
+                (await portalFetch(portal.origin, "/api/logout", {}, token, "http://evil.invalid")).status,
+                403,
+              )
+              assert.strictEqual(
+                (
+                  await rawPostFetch(
+                    `${portal.origin}/api/logout`,
+                    { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+                    "{}",
+                  )
+                ).status,
+                403,
+              )
+              assert.strictEqual(
+                (
+                  await rawPostFetch(
+                    `${portal.origin}/api/logout`,
+                    { Origin: portal.origin, "Content-Type": "text/plain", Authorization: `Bearer ${token}` },
+                    "{}",
+                  )
+                ).status,
+                415,
+              )
+              assert.strictEqual(
+                (
+                  await rawPostFetch(
+                    `${portal.origin}/api/logout`,
+                    { Origin: portal.origin, "Content-Type": "application/json" },
+                    `{"pad":"${"x".repeat(4200)}"}`,
+                  )
+                ).status,
+                413,
+              )
+              assert.strictEqual(
+                (
+                  await rawPostFetch(
+                    `${portal.origin}/api/logout`,
+                    { Origin: portal.origin, "Content-Type": "application/json" },
+                    "not-json",
+                  )
+                ).status,
+                400,
+              )
+              assert.strictEqual(
+                (
+                  await rawPostFetch(
+                    `${portal.origin}/api/logout`,
+                    { Origin: portal.origin, "Content-Type": "application/json" },
+                    "[]",
+                  )
+                ).status,
+                400,
+              )
+              assert.strictEqual((await portalFetch(portal.origin, "/api/unknown")).status, 404)
+              const badHost = validateLoopbackRequest({
+                requestUrl: `${portal.origin}/api/account`,
+                method: "GET",
+                hostHeader: "evil.local:18785",
+                originHeader: portal.origin,
+                expectedOrigin: portal.origin,
+              })
+              assert.strictEqual(badHost.ok, false)
+
+              assert.strictEqual((await portalFetch(portal.origin, "/api/logout", {}, token)).status, 200)
+              assert.strictEqual((await portalFetch(portal.origin, "/api/account", undefined, token)).status, 401)
+
+              const expFlow = await beginFlow()
+              clock += 300_001
+              assert.strictEqual(
+                await runPromise(portal.auth.confirmTelegramLogin(tgId("111"), expFlow.approval, true)),
+                false,
+              )
+              assert.strictEqual(
+                (await portalFetch(portal.origin, "/api/login/exchange", { browserSecret: expFlow.browserSecret }))
+                  .status,
+                410,
+              )
+
+              const denyFlow = await beginFlow()
+              assert.strictEqual(
+                await runPromise(portal.auth.confirmTelegramLogin(tgId("111"), denyFlow.approval, false)),
+                true,
+              )
+              assert.strictEqual(
+                (await portalFetch(portal.origin, "/api/login/exchange", { browserSecret: denyFlow.browserSecret }))
+                  .status,
+                409,
+              )
+
+              const replacedFlow = await beginFlow()
+              await issueLink()
+              assert.strictEqual(
+                await runPromise(
+                  portal.auth.confirmTelegramLogin(tgId("111"), replacedFlow.approval, true),
+                ),
+                false,
+              )
+
+              failDelivery = true
+              const undeliveredLink = await issueLink()
+              const undeliveredSecret = generateOpaqueSecret()
+              assert.strictEqual(
+                (
+                  await portalFetch(portal.origin, "/api/login/begin", {
+                    linkToken: undeliveredLink,
+                    browserSecret: undeliveredSecret,
+                  })
+                ).status,
+                503,
+              )
+              assert.strictEqual(
+                (await portalFetch(portal.origin, "/api/login/exchange", { browserSecret: undeliveredSecret })).status,
+                409,
+              )
+              failDelivery = false
+
+              const completeLogin = async (peer = "111", name = "Synthetic user 111") => {
+                const f = await beginFlow(peer, name)
+                assert.strictEqual(
+                  await runPromise(portal.auth.confirmTelegramLogin(tgId(peer), f.approval, true)),
+                  true,
+                )
+                const exchanged = await portalFetch(portal.origin, "/api/login/exchange", {
+                  browserSecret: f.browserSecret,
+                })
+                assert.strictEqual(exchanged.status, 200)
+                return (exchanged.json() as { readonly token: string }).token
+              }
+
+              const handle1 = await completeLogin("111", "Synthetic user 111")
+              const handle2 = await completeLogin("111", "Synthetic user 111")
+              const strangerHandle = await completeLogin("222", "Synthetic user 222")
+              assert.notStrictEqual(handle1, handle2)
+              assert.strictEqual(
+                (
+                  (await portalFetch(portal.origin, "/api/account", undefined, strangerHandle)).json() as {
+                    readonly userId: string
+                  }
+                ).userId,
+                otherAccount.user.id,
+              )
+
+              const savedPort = portal.port
+              await portal.stop()
+              portal = await openPortal(savedPort)
+              assert.strictEqual(
+                (
+                  (await portalFetch(portal.origin, "/api/account", undefined, handle1)).json() as {
+                    readonly userId: string
+                  }
+                ).userId,
+                ownerAccount.user.id,
+              )
+              assert.strictEqual((await portalFetch(portal.origin, "/api/logout", {}, handle1)).status, 200)
+              assert.strictEqual((await portalFetch(portal.origin, "/api/account", undefined, handle2)).status, 200)
+
+              clock += 3_600_001
+              assert.strictEqual((await portalFetch(portal.origin, "/api/account", undefined, handle2)).status, 401)
+
+              const originBoundToken = await completeLogin("111", "Synthetic user 111")
+              await portal.stop()
+              portal = await openPortal(0)
+              assert.strictEqual(
+                (await portalFetch(portal.origin, "/api/account", undefined, originBoundToken)).status,
+                401,
+              )
+
+              const suspendedToken = await completeLogin("111", "Synthetic user 111")
+              accountSuspended = true
+              assert.strictEqual(
+                (await portalFetch(portal.origin, "/api/account", undefined, suspendedToken)).status,
+                401,
+              )
+              assert.strictEqual(
+                (await portalFetch(portal.origin, "/api/logout", {}, suspendedToken)).status,
+                200,
+              )
+              accountSuspended = false
+              assert.strictEqual(
+                (await portalFetch(portal.origin, "/api/account", undefined, suspendedToken)).status,
+                401,
+              )
+            } finally {
+              await portal.stop()
+            }
+          }),
+        )
+      },
+  )
+
+  it.effect(
+    'matches login spec conformance driver and keeps secrets out of PublicLoginView (spec/auth/login.md, "Login invariants, revocation proofs, and witnesses")',
+    () =>
+      effect {
+        try tryPromise(async () => await loginDriver.reset())
+        const initialView = try tryPromise(async () => await loginDriver.observe("acct-a"))
+        try Effect.try(() => {
+          assert.strictEqual(initialView.linkStatus, "LoginNone")
+          assert.strictEqual(initialView.sessionActive, false)
+          assert.strictEqual("linkToken" in initialView, false)
+          assert.strictEqual("browserSecret" in initialView, false)
+          assert.strictEqual("sessionToken" in initialView, false)
+        })
+
+        const issued = try tryPromise(
+          async () =>
+            await loginDriver.dispatch(
+              "acct-a",
+              { type: "issueLoginLink", tgId: 101, eventId: 1, token: "link-1" },
+              "ChatAgent",
+            ),
+        )
+        const began = try tryPromise(
+          async () =>
+            await loginDriver.dispatch(
+              "acct-a",
+              { type: "beginBrowserLogin", bSecret: "bsec-1", code: 123456, tokenMatches: true },
+              "BrowserOwner",
+            ),
+        )
+        const approved = try tryPromise(
+          async () =>
+            await loginDriver.dispatch(
+              "acct-a",
+              { type: "confirmTelegramLogin", tgId: 101, allow: true },
+              "ChatAgent",
+            ),
+        )
+        const exchanged = try tryPromise(
+          async () =>
+            await loginDriver.dispatch(
+              "acct-a",
+              { type: "exchangeBrowserLogin", sToken: "sess-1", secretMatches: true },
+              "BrowserOwner",
+            ),
+        )
+        const suspended = try tryPromise(
+          async () => await loginDriver.dispatch("acct-a", { type: "suspendAccount" }, "ChainWorld"),
+        )
+        const revoked = try tryPromise(
+          async () => await loginDriver.dispatch("acct-a", { type: "revokeBrowserSession" }, "BrowserOwner"),
+        )
+        const reactivated = try tryPromise(
+          async () => await loginDriver.dispatch("acct-a", { type: "reactivateAccount" }, "ChainWorld"),
+        )
+        const malformed = try tryPromise(
+          async () => await loginDriver.receive!("acct-a", { type: "bogus" }, "BrowserOwner"),
+        )
+        const finalView = try tryPromise(async () => await loginDriver.observe("acct-a"))
+
+        const conformanceReport = try tryPromise(() => runLoginConformanceCheck())
+        try Effect.try(() => {
+          assert.strictEqual(issued, "accepted")
+          assert.strictEqual(began, "accepted")
+          assert.strictEqual(approved, "accepted")
+          assert.strictEqual(exchanged, "accepted")
+          assert.strictEqual(suspended, "accepted")
+          assert.strictEqual(revoked, "accepted")
+          assert.strictEqual(reactivated, "accepted")
+          assert.strictEqual(malformed, "refused")
+          assert.strictEqual(finalView.linkStatus, "LoginConsumed")
+          assert.strictEqual(finalView.sessionActive, false)
+          assert.strictEqual(finalView.sessionRevoked, true)
+          assert.strictEqual(finalView.accountActive, true)
+          assert.strictEqual(conformanceReport.coverage.uncovered.length, 0)
+          assert.strictEqual(conformanceReport.probes > 0, true)
+          assert.strictEqual(LoginSpec.isSessionValid(LoginSpec.initial), false)
+        })
+      },
+  )
+})

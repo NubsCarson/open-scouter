@@ -1,0 +1,21 @@
+{
+  "mode": "vibelang",
+  "spec": {
+    "dir": "spec",
+    "owners": {
+      "core": "packages/core",
+      "solana": "packages/solana",
+      "custody": "packages/custody",
+      "ledger": "packages/ledger",
+      "auth": "packages/auth",
+      "agent": "packages/agent",
+      "web": "apps/web"
+    }
+  },
+  "cacheDir": ".spec-cache",
+  "stages": {
+    "types": "vibelang",
+    "tests": "vitest",
+    "explore": "auto"
+  }
+}

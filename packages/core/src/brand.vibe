@@ -1,0 +1,137 @@
+export const OPEN_SCOUTER_VERSION = "0.2.0" as const
+export const POLICY_VERSION = "ob02-route-v2-steward-1" as const
+
+export const JUPITER_PROGRAM = "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4" as const
+export const ORCA_WHIRLPOOL_PROGRAM = "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc" as const
+export const WRAPPED_SOL_MINT = "So11111111111111111111111111111111111111112" as const
+export const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" as const
+export const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA" as const
+export const ATA_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL" as const
+export const SYSTEM_PROGRAM = "11111111111111111111111111111111" as const
+export const COMPUTE_BUDGET_PROGRAM = "ComputeBudget111111111111111111111111111111" as const
+export const MEMO_PROGRAM = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr" as const
+export const CLOCK_SYSVAR = "SysvarC1ock11111111111111111111111111111111" as const
+export const ADDRESS_LOOKUP_TABLE_PROGRAM = "AddressLookupTab1e1111111111111111111111111" as const
+
+export const FULL_BPS = 10_000 as const
+export const PLAN_TTL_SECONDS = 120 as const
+export const MAX_SEND_ATTEMPTS = 3 as const
+export const FIXTURE_RENT_LAMPORTS = 2_039_280n
+export const FIXTURE_COMPUTE_LIMIT = 1_000_000 as const
+export const FIXTURE_COMPUTE_PRICE_MICROLAMPORTS = 1_000 as const
+
+export const STEWARD_DEFAULT_TENANT_ID = "open-scouter-offline" as const
+export const STEWARD_DEFAULT_DOMAIN = "signing-vault" as const
+export const STEWARD_DEFAULT_WALLET_NAME = "offline-fixture" as const
+export const DEFAULT_BROWSER_IDENTITY_NAMESPACE = "open-scouter-owner" as const
+export const DEFAULT_TELEGRAM_IDENTITY_NAMESPACE = "open-scouter-local-telegram" as const
+
+export type WalletAddress = string & { readonly __brand: "WalletAddress" }
+export type PlanId = string & { readonly __brand: "PlanId" }
+export type ActionId = string & { readonly __brand: "ActionId" }
+export type MessageDigest = string & { readonly __brand: "MessageDigest" }
+export type SignatureString = string & { readonly __brand: "SignatureString" }
+export type IdempotencyKey = string & { readonly __brand: "IdempotencyKey" }
+export type SessionToken = string & { readonly __brand: "SessionToken" }
+export type PairingCode = string & { readonly __brand: "PairingCode" }
+export type TelegramUserId = string & { readonly __brand: "TelegramUserId" }
+export type TelegramConversationId = string & { readonly __brand: "TelegramConversationId" }
+export type PolicyId = string & { readonly __brand: "PolicyId" }
+export type AgentId = string & { readonly __brand: "AgentId" }
+export type TenantId = string & { readonly __brand: "TenantId" }
+
+export type SwapDirectionName = "sol-to-usdc" | "usdc-to-sol"
+export type NetworkName = "offline-fixture"
+export type ChatChannel = "telegram" | "imessage"
+export type ActionStateName = "signed" | "unknown" | "finalized" | "failed" | "expired_unlanded"
+
+const BASE58_PUBKEY_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/
+const HEX_32_RE = /^[0-9a-f]{32}$/
+const HEX_64_RE = /^[0-9a-f]{64}$/
+const TELEGRAM_ID_RE = /^[1-9][0-9]{0,19}$/
+const TELEGRAM_CONV_RE = /^[0-9]+:[1-9][0-9]*$/
+const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/
+
+export function isWalletAddress(value: unknown): value is WalletAddress {
+  return typeof value === "string" && BASE58_PUBKEY_RE.test(value)
+}
+
+export function isPlanId(value: unknown): value is PlanId {
+  return typeof value === "string" && HEX_32_RE.test(value)
+}
+
+export function isActionId(value: unknown): value is ActionId {
+  return typeof value === "string" && HEX_32_RE.test(value)
+}
+
+export function isMessageDigest(value: unknown): value is MessageDigest {
+  return typeof value === "string" && HEX_64_RE.test(value)
+}
+
+export function isIdempotencyKey(value: unknown): value is IdempotencyKey {
+  return typeof value === "string" && value.length >= 1 && value.length <= 128
+}
+
+export function isTelegramUserId(value: unknown): value is TelegramUserId {
+  return typeof value === "string" && TELEGRAM_ID_RE.test(value)
+}
+
+export function isTelegramConversationId(value: unknown): value is TelegramConversationId {
+  return typeof value === "string" && TELEGRAM_CONV_RE.test(value)
+}
+
+export function isSafeIdentifier(value: unknown): value is string {
+  return typeof value === "string" && SAFE_ID_RE.test(value)
+}
+
+export function parseWalletAddress(value: string): WalletAddress | undefined {
+  return isWalletAddress(value) ? value : undefined
+}
+
+export function parsePlanId(value: string): PlanId | undefined {
+  return isPlanId(value) ? value : undefined
+}
+
+export function parseActionId(value: string): ActionId | undefined {
+  return isActionId(value) ? value : undefined
+}
+
+export function parseMessageDigest(value: string): MessageDigest | undefined {
+  return isMessageDigest(value) ? value : undefined
+}
+
+export function parseIdempotencyKey(value: string): IdempotencyKey | undefined {
+  return isIdempotencyKey(value) ? value : undefined
+}
+
+export function parseTelegramUserId(value: string): TelegramUserId | undefined {
+  return isTelegramUserId(value) ? value : undefined
+}
+
+export function parseTelegramConversationId(value: string): TelegramConversationId | undefined {
+  return isTelegramConversationId(value) ? value : undefined
+}
+
+export function asSignatureString(value: string): SignatureString {
+  return value as SignatureString
+}
+
+export function asSessionToken(value: string): SessionToken {
+  return value as SessionToken
+}
+
+export function asPairingCode(value: string): PairingCode {
+  return value as PairingCode
+}
+
+export function asPolicyId(value: string): PolicyId {
+  return value as PolicyId
+}
+
+export function asAgentId(value: string): AgentId {
+  return value as AgentId
+}
+
+export function asTenantId(value: string): TenantId {
+  return value as TenantId
+}

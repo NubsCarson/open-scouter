@@ -1,0 +1,310 @@
+import {
+  SolanaChainPort,
+  SolanaPolicyError,
+  type SolanaChainHandle,
+  type SwapDirectionName,
+  type WalletAddress,
+} from "@open-scouter/core"
+import * as SolanaSpec from "../gen/solana.effect.vibe"
+import {
+  LocalChain,
+  decodeAddressLookupTable,
+  decodeClockSysvar,
+  resolveDefaultFixturesDir,
+  verifyProgramProvenance,
+  type JournalTransactionRecord,
+  type LocalChainOptions,
+  type ProgramProvenanceEntry,
+  type VerifiedProgramBinary,
+} from "./local-chain.ts"
+import {
+  decodeBase64Strict,
+  decodeCanonicalMessage,
+  decodeExactInput,
+  decodeTokenAccountAmount,
+  deriveAta,
+  encodeCompiledMessage,
+  encodePubkeyAddress,
+  encodeSignedTransactionWire,
+  minimumOutputBigInt,
+  mintGovernedSolanaSigningGrant,
+  normalizedSolanaMessageDigest,
+  normalizedSolanaMessageDigestFromTransaction,
+  sha256Hex,
+  unpackSignedTransaction,
+  unpackSignedTransactionBase64,
+  verifyBuildQuote,
+  verifyEd25519Signature,
+  verifyWhirlpools,
+  type DecodedSignedTransaction,
+  type FixtureAccountMeta,
+  type FixtureBuild,
+  type FixtureInstruction,
+  type FixtureRoutePlanEntry,
+  type MintGrantParams,
+  type SnapshotAccountEntry,
+} from "./jupiter.ts"
+import {
+  ROUTE_V2_HEADER_SIZE,
+  ROUTE_V2_PREFIX_SIZE,
+  WHIRLPOOL_V1_VARIANT,
+  WHIRLPOOL_V2_VARIANT,
+  classifyDiscriminator,
+  classifyWhirlpoolVariant,
+  computeMinimumOutputCeil,
+  hasRouteV2Discriminator,
+  isValidSingleLegSlice,
+  legByteLength,
+  readU16Le,
+  readU32Le,
+  verifyQualifiedRouteBytes,
+  verifySimulationAccounting,
+} from "./jupiter-pure.ts"
+import {
+  DEFAULT_JUPITER_API_BASE,
+  LiveJupiterClient,
+  isMainnetSendEnabled,
+  type FetchLike,
+  type LiveBuildParams,
+  type LiveJupiterOptions,
+  type LiveQuoteParams,
+  type LiveVerifiedBuildResult,
+} from "./live-jupiter.ts"
+import {
+  DEFAULT_SOLANA_RPC_URL,
+  LiveSolanaRpcClient,
+  type LiveSolanaRpcOptions,
+  type RpcLatestBlockhash,
+  type RpcSignatureStatus,
+  type RpcSimulationResult,
+  type RpcSplTokenBalance,
+} from "./live-rpc.ts"
+import {
+  makeMarketResearchHandle,
+  marketResearchLive,
+  type MarketResearchOptions,
+} from "./market.ts"
+import {
+  BONK_MINT,
+  JUP_MINT,
+  KNOWN_TOKEN_REGISTRY,
+  formatAtomicAmount,
+  parseDecimalToAtomic,
+  parseNlSwapIntent,
+  resolveTokenMint,
+  type KnownTokenInfo,
+  type ParseNlSwapOptions,
+} from "./nl-intent.ts"
+
+export { SolanaSpec }
+export { OPEN_SCOUTER_VERSION } from "@open-scouter/core"
+export {
+  BONK_MINT,
+  DEFAULT_JUPITER_API_BASE,
+  DEFAULT_SOLANA_RPC_URL,
+  JUP_MINT,
+  KNOWN_TOKEN_REGISTRY,
+  LiveJupiterClient,
+  LiveSolanaRpcClient,
+  LocalChain,
+  ROUTE_V2_HEADER_SIZE,
+  ROUTE_V2_PREFIX_SIZE,
+  WHIRLPOOL_V1_VARIANT,
+  WHIRLPOOL_V2_VARIANT,
+  classifyDiscriminator,
+  classifyWhirlpoolVariant,
+  computeMinimumOutputCeil,
+  decodeAddressLookupTable,
+  decodeBase64Strict,
+  decodeCanonicalMessage,
+  decodeClockSysvar,
+  decodeExactInput,
+  decodeTokenAccountAmount,
+  deriveAta,
+  encodeCompiledMessage,
+  encodePubkeyAddress,
+  encodeSignedTransactionWire,
+  formatAtomicAmount,
+  hasRouteV2Discriminator,
+  isMainnetSendEnabled,
+  isValidSingleLegSlice,
+  legByteLength,
+  makeMarketResearchHandle,
+  marketResearchLive,
+  minimumOutputBigInt,
+  mintGovernedSolanaSigningGrant,
+  normalizedSolanaMessageDigest,
+  normalizedSolanaMessageDigestFromTransaction,
+  parseDecimalToAtomic,
+  parseNlSwapIntent,
+  readU16Le,
+  readU32Le,
+  resolveDefaultFixturesDir,
+  resolveTokenMint,
+  sha256Hex,
+  unpackSignedTransaction,
+  unpackSignedTransactionBase64,
+  verifyBuildQuote,
+  verifyEd25519Signature,
+  verifyProgramProvenance,
+  verifyQualifiedRouteBytes,
+  verifySimulationAccounting,
+  verifyWhirlpools,
+  type DecodedSignedTransaction,
+  type FetchLike,
+  type FixtureAccountMeta,
+  type FixtureBuild,
+  type FixtureInstruction,
+  type FixtureRoutePlanEntry,
+  type JournalTransactionRecord,
+  type KnownTokenInfo,
+  type LiveBuildParams,
+  type LiveJupiterOptions,
+  type LiveQuoteParams,
+  type LiveSolanaRpcOptions,
+  type LiveVerifiedBuildResult,
+  type LocalChainOptions,
+  type MarketResearchOptions,
+  type MintGrantParams,
+  type ParseNlSwapOptions,
+  type ProgramProvenanceEntry,
+  type RpcLatestBlockhash,
+  type RpcSignatureStatus,
+  type RpcSimulationResult,
+  type RpcSplTokenBalance,
+  type SnapshotAccountEntry,
+  type VerifiedProgramBinary,
+}
+
+type SolanaErrorCode =
+  | "invalid_route"
+  | "invalid_whirlpool"
+  | "invalid_fixture"
+  | "simulation_failed"
+  | "invalid_transaction"
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function mapSolanaError(error: unknown, fallback: SolanaErrorCode): SolanaPolicyError {
+  if (error instanceof SolanaPolicyError) {
+    return error
+  }
+  const message = errorMessage(error)
+  if (message.includes("Whirlpool")) {
+    return new SolanaPolicyError({ code: "invalid_whirlpool", message })
+  }
+  if (message.includes("Jupiter")) {
+    return new SolanaPolicyError({ code: "invalid_route", message })
+  }
+  if (message.includes("simulation") || message.includes("Simulated")) {
+    return new SolanaPolicyError({ code: "simulation_failed", message })
+  }
+  return new SolanaPolicyError({ code: fallback, message })
+}
+
+export function makeSolanaChainHandle(chain: LocalChain): SolanaChainHandle {
+  return {
+    direction: chain.direction,
+    inputMint: chain.inputMint,
+    outputMint: chain.outputMint,
+    quote: chain.quote,
+    effect fixtureConfig(browserIdentityNamespace: string) {
+      return try sync(() => chain.fixtureConfig(browserIdentityNamespace))
+    },
+    effect latestBlockhash() {
+      return try sync(() => chain.latestBlockhash())
+    },
+    effect fundFixtureWallet(wallet: WalletAddress) {
+      return try tryPromise({
+        try: () => chain.fundFixtureWallet(wallet),
+        catch: (error) => mapSolanaError(error, "invalid_fixture"),
+      })
+    },
+    effect compileAndSimulate(signer: WalletAddress) {
+      return try tryPromise({
+        try: () => chain.compileAndSimulate(signer),
+        catch: (error) => mapSolanaError(error, "simulation_failed"),
+      })
+    },
+    effect simulateMessage(messageBytes: Uint8Array) {
+      return try tryPromise({
+        try: () => chain.simulateMessage(messageBytes),
+        catch: (error) => mapSolanaError(error, "simulation_failed"),
+      })
+    },
+    effect broadcastSignedTransaction(signedBytes: Uint8Array, signer: WalletAddress) {
+      return try tryPromise({
+        try: () => chain.broadcastSignedTransaction(signedBytes, signer),
+        catch: (error) => mapSolanaError(error, "invalid_transaction"),
+      })
+    },
+    effect hasTransaction(signature: string) {
+      return try sync(() => chain.hasTransaction(signature))
+    },
+    effect expireBlockhash() {
+      return try sync(() => chain.expireBlockhash())
+    },
+  }
+}
+
+export function solanaChainLive(direction: SwapDirectionName, options?: LocalChainOptions) {
+  return Layer.effect(
+    SolanaChainPort,
+    effect {
+      const chain = try tryPromise({
+        try: () => LocalChain.create(direction, options),
+        catch: (error) => mapSolanaError(error, "invalid_fixture"),
+      })
+      return makeSolanaChainHandle(chain)
+    },
+  )
+}
+
+export function solanaChainScopedLive(direction: SwapDirectionName, options?: LocalChainOptions) {
+  return Layer.effect(
+    SolanaChainPort,
+    effect {
+      const chain = try acquireRelease(
+        tryPromise({
+          try: () => LocalChain.create(direction, options),
+          catch: (error) => mapSolanaError(error, "invalid_fixture"),
+        }),
+        (instance) => sync(() => instance.close()),
+      )
+      return makeSolanaChainHandle(chain)
+    },
+  )
+}
+
+export interface VerifierSession {
+  dispatch(event: SolanaSpec.Event): ("accepted" | "refused")!!
+  receive(raw: unknown): ("accepted" | "refused")!!
+  observe(): SolanaSpec.VerifierState!!
+}
+
+export effect function makeVerifierSession(): VerifierSession!! {
+  const stateRef = try Ref.make(SolanaSpec.initial)
+  const machine = try SolanaSpec.machineOver(
+    () => Ref.get(stateRef),
+    (next) => Ref.set(stateRef, next),
+  )
+  return {
+    effect dispatch(event: SolanaSpec.Event) {
+      return match (try exit(machine.send(event))) {
+        when Exit.Success: "accepted";
+        when Exit.Failure: "refused";
+      }
+    },
+    effect receive(raw: unknown) {
+      return match (try exit(machine.receive(raw))) {
+        when Exit.Success: "accepted";
+        when Exit.Failure: "refused";
+      }
+    },
+    effect observe() {
+      return try machine.get()
+    },
+  }
+}

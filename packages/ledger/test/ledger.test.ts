@@ -482,8 +482,13 @@ const SOL_TO_USDC_INTENT: SwapIntentDto = {
   slippage_bps: 50,
 };
 
-describe('Durable SQLite swap ledger and loopback API T01-T08 (spec/ledger/index.md, "Story: Persist signed transactions before broadcast and enforce Steward-only approval")', () => {
-  const fixturesDir = resolveDefaultFixturesDir();
+const defaultFixturesDir = resolveDefaultFixturesDir();
+const hasElfFixtures =
+  fs.existsSync(path.join(defaultFixturesDir, "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4.elf.gz")) &&
+  fs.existsSync(path.join(defaultFixturesDir, "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc.elf.gz"));
+
+describe.skipIf(!hasElfFixtures)('Durable SQLite swap ledger and loopback API T01-T08 (spec/ledger/index.md, "Story: Persist signed transactions before broadcast and enforce Steward-only approval")', () => {
+  const fixturesDir = defaultFixturesDir;
 
   it('T01: initializes Nov 6 + policy SQLite tables with WAL/FULL and completes Steward-only swaps in both directions (spec/ledger/index.md, "Ledger state and constants")', async () => {
     for (const direction of ["sol-to-usdc", "usdc-to-sol"] as const) {

@@ -112,9 +112,49 @@ function ensurePrivateDir(dirPath: string): void {
   fs.chmodSync(dirPath, 0o700);
 }
 
+function canonicalizePath(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  const missingSegments: string[] = [];
+  let probe = resolved;
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) return resolved;
+    missingSegments.unshift(path.basename(probe));
+    probe = parent;
+  }
+  const realBase = fs.realpathSync(probe);
+  return missingSegments.length > 0 ? path.join(realBase, ...missingSegments) : realBase;
+}
+
+function isRegularFileNoFollow(filePath: string): boolean {
+  try {
+    return fs.lstatSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isRealDirectoryNoFollow(dirPath: string): boolean {
+  try {
+    return fs.lstatSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 function copyFilePrivate(src: string, dst: string): void {
+  const srcStat = fs.lstatSync(src);
+  if (!srcStat.isFile()) {
+    throw new Error(`Refusing to copy non-regular or symlinked file: ${src}`);
+  }
   ensurePrivateDir(path.dirname(dst));
-  fs.copyFileSync(src, dst);
+  const data = fs.readFileSync(src);
+  const fd = fs.openSync(dst, "w", 0o600);
+  try {
+    fs.writeFileSync(fd, data);
+  } finally {
+    fs.closeSync(fd);
+  }
   fs.chmodSync(dst, 0o600);
 }
 
@@ -154,18 +194,23 @@ function validateSourceAndTarget(sourceDir: string, targetDir: string): {
   readonly resolvedSource: string;
   readonly resolvedTarget: string;
 } {
-  const resolvedSource = path.resolve(sourceDir);
-  const resolvedTarget = path.resolve(targetDir);
-  if (!fs.existsSync(resolvedSource) || !fs.statSync(resolvedSource).isDirectory()) {
-    throw new Error(`Source state directory does not exist: ${resolvedSource}`);
+  const rawSource = path.resolve(sourceDir);
+  if (!fs.existsSync(rawSource) || !fs.statSync(rawSource).isDirectory()) {
+    throw new Error(`Source state directory does not exist: ${rawSource}`);
   }
-  if (resolvedSource === resolvedTarget || resolvedTarget.startsWith(`${resolvedSource}${path.sep}`)) {
-    throw new Error("Target directory must not equal or be nested inside the read-only source directory.");
+  const resolvedSource = fs.realpathSync(rawSource);
+  const resolvedTarget = canonicalizePath(targetDir);
+  if (
+    resolvedSource === resolvedTarget ||
+    resolvedTarget.startsWith(`${resolvedSource}${path.sep}`) ||
+    resolvedSource.startsWith(`${resolvedTarget}${path.sep}`)
+  ) {
+    throw new Error("Target directory must not equal, contain, or be nested inside the read-only source directory.");
   }
   if (fs.existsSync(resolvedTarget)) {
-    const stat = fs.statSync(resolvedTarget);
+    const stat = fs.lstatSync(resolvedTarget);
     if (!stat.isDirectory()) {
-      throw new Error(`Target path exists and is not a directory: ${resolvedTarget}`);
+      throw new Error(`Target path exists and is not a regular directory: ${resolvedTarget}`);
     }
     if (fs.readdirSync(resolvedTarget).length > 0) {
       throw new Error(`Refusing to migrate into non-empty target directory: ${resolvedTarget}`);
@@ -184,9 +229,9 @@ function migrateSqliteFile(
   const srcMain = path.join(resolvedSource, sourceRel);
   const srcWal = `${srcMain}-wal`;
   const srcShm = `${srcMain}-shm`;
-  const present = fs.existsSync(srcMain);
-  const walExists = fs.existsSync(srcWal);
-  const shmExists = fs.existsSync(srcShm);
+  const present = isRegularFileNoFollow(srcMain);
+  const walExists = isRegularFileNoFollow(srcWal);
+  const shmExists = isRegularFileNoFollow(srcShm);
   if (!present || dryRun) {
     return {
       present,
@@ -251,7 +296,7 @@ async function migratePgliteDirectory(
   dryRun: boolean,
 ): Promise<PgliteMigrationSummary> {
   const srcDir = path.join(resolvedSource, sourceRel);
-  const present = fs.existsSync(srcDir) && fs.statSync(srcDir).isDirectory();
+  const present = isRealDirectoryNoFollow(srcDir);
   if (!present) {
     return {
       present: false,
@@ -406,8 +451,8 @@ export async function migrateStateDirectory(options: MigrateStateOptions): Promi
   );
 
   const srcSessionKey = path.join(resolvedSource, "shared-local/browser-session-key");
-  const sessionKeyPresent = fs.existsSync(srcSessionKey) && fs.statSync(srcSessionKey).isFile();
-  const sessionKeyBytes = sessionKeyPresent ? fs.statSync(srcSessionKey).size : 0;
+  const sessionKeyPresent = isRegularFileNoFollow(srcSessionKey);
+  const sessionKeyBytes = sessionKeyPresent ? fs.lstatSync(srcSessionKey).size : 0;
   if (sessionKeyPresent && !dryRun) {
     copyFilePrivate(srcSessionKey, path.join(resolvedTarget, "auth/browser-session-key"));
   }
@@ -428,13 +473,13 @@ export async function migrateStateDirectory(options: MigrateStateOptions): Promi
   );
 
   const srcActivation = path.join(resolvedSource, "telegram-activation");
-  const activationPresent = fs.existsSync(srcActivation) && fs.statSync(srcActivation).isFile();
+  const activationPresent = isRegularFileNoFollow(srcActivation);
   if (activationPresent && !dryRun) {
     copyFilePrivate(srcActivation, path.join(resolvedTarget, "agent/telegram-activation"));
   }
 
   const srcVision = path.join(resolvedSource, "vision");
-  const visionPresent = fs.existsSync(srcVision) && fs.statSync(srcVision).isDirectory();
+  const visionPresent = isRealDirectoryNoFollow(srcVision);
   const targetVisionPath = path.join(resolvedTarget, "vision");
   if (visionPresent && copyVision && !dryRun) {
     copyDirectoryRecursivePrivate(srcVision, targetVisionPath);

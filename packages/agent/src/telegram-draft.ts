@@ -15,6 +15,7 @@ export interface DraftTransport {
 export interface TelegramDraftOptions {
   readonly throttleMs?: number
   readonly maxLength?: number
+  readonly disposeTimeoutMs?: number
   readonly onPreviewEmitted?: (snapshotCount: number) => void | Promise<void>
 }
 
@@ -33,6 +34,7 @@ export function createTelegramDraft(
 ): TelegramDraftController {
   const throttleMs = options?.throttleMs ?? 450
   const maxLength = options?.maxLength ?? 3600
+  const disposeTimeoutMs = options?.disposeTimeoutMs ?? 5_000
 
   let preview: SentMessage | undefined
   let activeFiber: Fiber.Fiber<void, never> | undefined
@@ -147,7 +149,16 @@ export function createTelegramDraft(
       if (finalized || finalAttempted) return
       await close()
       if (preview) {
-        await transport.edit(preview.message_id, text)
+        const messageId = preview.message_id
+        await Effect.runPromise(
+          Effect.race(
+            Effect.tryPromise({
+              try: () => transport.edit(messageId, text),
+              catch: () => undefined,
+            }).pipe(Effect.asVoid),
+            Effect.sleep(Duration.millis(disposeTimeoutMs)),
+          ),
+        )
       }
     },
   }

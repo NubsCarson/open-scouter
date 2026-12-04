@@ -1,3 +1,6 @@
+import { decodeBase58 } from "./base58.ts"
+import { assertNonEmptyToken, assertSafeBrand } from "./brand-assert.ts"
+
 export const OPEN_SCOUTER_VERSION = "0.2.0" as const
 export const POLICY_VERSION = "ob02-route-v2-steward-1" as const
 
@@ -54,7 +57,14 @@ const TELEGRAM_CONV_RE = /^[0-9]+:[1-9][0-9]*$/
 const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/
 
 export function isWalletAddress(value: unknown): value is WalletAddress {
-  return typeof value === "string" && BASE58_PUBKEY_RE.test(value)
+  if (typeof value !== "string" || !BASE58_PUBKEY_RE.test(value)) {
+    return false
+  }
+  try {
+    return decodeBase58(value).length === 32
+  } catch {
+    return false
+  }
 }
 
 export function isPlanId(value: unknown): value is PlanId {
@@ -114,25 +124,31 @@ export function parseTelegramConversationId(value: string): TelegramConversation
 }
 
 export function asSignatureString(value: string): SignatureString {
+  assertNonEmptyToken(value, "SignatureString", 128)
   return value as SignatureString
 }
 
 export function asSessionToken(value: string): SessionToken {
+  assertNonEmptyToken(value, "SessionToken", 256)
   return value as SessionToken
 }
 
 export function asPairingCode(value: string): PairingCode {
+  assertSafeBrand(value, "PairingCode")
   return value as PairingCode
 }
 
 export function asPolicyId(value: string): PolicyId {
+  assertSafeBrand(value, "PolicyId")
   return value as PolicyId
 }
 
 export function asAgentId(value: string): AgentId {
+  assertSafeBrand(value, "AgentId")
   return value as AgentId
 }
 
 export function asTenantId(value: string): TenantId {
+  assertSafeBrand(value, "TenantId")
   return value as TenantId
 }

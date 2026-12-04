@@ -5,7 +5,12 @@ import {
   isWalletAddress,
   type WalletAddress,
 } from "@open-scouter/core";
-import { isMainnetSendEnabled, type FetchLike } from "./live-jupiter.ts";
+import {
+  assertSafeEndpointUrl,
+  isMainnetSendEnabled,
+  sanitizeEndpointError,
+  type FetchLike,
+} from "./live-jupiter.ts";
 
 export const DEFAULT_SOLANA_RPC_URL = "https://api.mainnet-beta.solana.com";
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -109,7 +114,7 @@ export class LiveSolanaRpcClient {
   private requestCounter = 0;
 
   constructor(options: LiveSolanaRpcOptions = {}) {
-    this.rpcUrl = options.rpcUrl ?? DEFAULT_SOLANA_RPC_URL;
+    this.rpcUrl = assertSafeEndpointUrl(options.rpcUrl ?? DEFAULT_SOLANA_RPC_URL, "Solana RPC");
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.mainnetSendEnabled =
@@ -140,17 +145,22 @@ export class LiveSolanaRpcClient {
       }
       const parsed = (await response.json()) as JsonRpcResponse;
       if (parsed.error) {
+        const safeErr = sanitizeEndpointError(parsed.error.message ?? "unknown", this.rpcUrl);
         throw new SolanaPolicyError({
           code: "invalid_transaction",
-          message: `Solana RPC ${method} error: ${parsed.error.message ?? "unknown"}`,
+          message: `Solana RPC ${method} error: ${safeErr}`,
         });
       }
       return parsed.result as T;
     } catch (error) {
       if (error instanceof SolanaPolicyError) throw error;
+      const safeMsg = sanitizeEndpointError(
+        error instanceof Error ? error.message : String(error),
+        this.rpcUrl,
+      );
       throw new SolanaPolicyError({
         code: "invalid_transaction",
-        message: `Solana RPC ${method} failed: ${error instanceof Error ? error.message : String(error)}`,
+        message: `Solana RPC ${method} failed: ${safeMsg}`,
       });
     }
   }
@@ -288,7 +298,7 @@ export class LiveSolanaRpcClient {
       value?: { err?: unknown; logs?: string[] | null; unitsConsumed?: number | null };
     }>("simulateTransaction", [
       wireBase64,
-      { encoding: "base64", sigVerify: false, commitment: "processed" },
+      { encoding: "base64", sigVerify: false, commitment: "confirmed" },
     ]);
     if (!raw?.value) {
       throw new SolanaPolicyError({
@@ -320,7 +330,7 @@ export class LiveSolanaRpcClient {
         encoding: "base64",
         sigVerify: false,
         replaceRecentBlockhash: true,
-        commitment: "processed",
+        commitment: "confirmed",
         accounts: {
           encoding: "base64",
           addresses: [...accountAddresses],
@@ -402,7 +412,10 @@ export class LiveSolanaRpcClient {
       { encoding: "jsonParsed", commitment: "confirmed" },
     ]);
     if (!Array.isArray(raw?.value)) {
-      return [];
+      throw new SolanaPolicyError({
+        code: "simulation_failed",
+        message: "Malformed getTokenAccountsByOwner RPC response",
+      });
     }
     const balances: RpcSplTokenBalance[] = [];
     for (const item of raw.value) {
@@ -447,7 +460,10 @@ export class LiveSolanaRpcClient {
       { encoding: "base64", commitment: "confirmed" },
     ]);
     if (!Array.isArray(raw?.value)) {
-      return [];
+      throw new SolanaPolicyError({
+        code: "simulation_failed",
+        message: "Malformed getTokenAccountsByOwner raw RPC response",
+      });
     }
     const accounts: RpcAccountInfo[] = [];
     for (const item of raw.value) {

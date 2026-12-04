@@ -1,0 +1,152 @@
+// spec/core/index.md, "Story: Share one verified trading and custody vocabulary"
+import { assert, describe, it } from "@effect/vitest"
+import {
+  BONK_MINT,
+  CoreSpec,
+  JITOSOL_MINT,
+  JUPITER_PROGRAM,
+  JUP_MINT,
+  KNOWN_SOLANA_TOKENS,
+  KNOWN_SOLANA_TOKENS_BY_MINT,
+  ORCA_WHIRLPOOL_PROGRAM,
+  SYSTEM_PROGRAM,
+  USDC_MINT,
+  WRAPPED_SOL_MINT,
+  asAgentId,
+  asPairingCode,
+  asPolicyId,
+  asSessionToken,
+  asSignatureString,
+  asTenantId,
+  decodeBase58,
+  encodeBase58,
+  findKnownSolanaToken,
+  isWalletAddress,
+  parseWalletAddress,
+} from "../src/index.vibe"
+
+describe('Open Scouter Core vocabulary and primitives (spec/core/index.md, "Story: Share one verified trading and custody vocabulary")', () => {
+  it('enforces closed actors, directions, Steward-only authorization, and terminal action laws (spec/core/index.md, "Actors, assets, directions, and Steward-only custody are closed enumerations")', () => {
+    const actors: readonly CoreSpec.Actor[] = ["ChatAgent", "BrowserOwner", "ChainWorld"]
+    const custodies: readonly CoreSpec.CustodyMode[] = ["StewardOnly", "UnsupportedCustody"]
+    const directions: readonly CoreSpec.SwapDirection[] = ["SolToUsdc", "UsdcToSol"]
+    const lifecycles: readonly CoreSpec.ActionLifecycle[] = [
+      "ActionSigned",
+      "ActionUnknown",
+      "ActionFinalized",
+      "ActionFailed",
+      "ActionExpiredUnlanded",
+    ]
+
+    assert.strictEqual(CoreSpec.fullBps, 10_000)
+    assert.strictEqual(CoreSpec.planTtlSeconds, 120)
+    assert.strictEqual(CoreSpec.maxSendAttempts, 3)
+
+    for (const direction of directions) {
+      assert.strictEqual(CoreSpec.lawDirectionPairsDistinctAssets(direction), true)
+    }
+    assert.strictEqual(CoreSpec.inputAssetOf("SolToUsdc"), "Sol")
+    assert.strictEqual(CoreSpec.outputAssetOf("SolToUsdc"), "Usdc")
+    assert.strictEqual(CoreSpec.inputAssetOf("UsdcToSol"), "Usdc")
+    assert.strictEqual(CoreSpec.outputAssetOf("UsdcToSol"), "Sol")
+
+    for (const custody of custodies) {
+      assert.strictEqual(CoreSpec.lawChatAgentNeverAuthorizesSign(custody), true)
+    }
+    for (const actor of actors) {
+      assert.strictEqual(CoreSpec.lawOnlyBrowserOwnerMutatesPolicy(actor), true)
+      assert.strictEqual(CoreSpec.lawUnsupportedCustodyNeverSigns(actor), true)
+      for (const custody of custodies) {
+        assert.strictEqual(CoreSpec.lawOnlyBrowserOwnerAuthorizesSign(actor, custody), true)
+      }
+    }
+    assert.strictEqual(CoreSpec.canAuthorizeStewardSign("BrowserOwner", "StewardOnly"), true)
+    assert.strictEqual(CoreSpec.canAuthorizeStewardSign("ChatAgent", "StewardOnly"), false)
+    assert.strictEqual(CoreSpec.canMutateStewardPolicy("BrowserOwner"), true)
+    assert.strictEqual(CoreSpec.canMutateStewardPolicy("ChatAgent"), false)
+
+    for (const lifecycle of lifecycles) {
+      assert.strictEqual(CoreSpec.lawSignedAndUnknownAreNotTerminal(lifecycle), true)
+    }
+    assert.strictEqual(CoreSpec.isTerminalAction("ActionFinalized"), true)
+    assert.strictEqual(CoreSpec.isTerminalAction("ActionFailed"), true)
+    assert.strictEqual(CoreSpec.isTerminalAction("ActionExpiredUnlanded"), true)
+    assert.strictEqual(CoreSpec.isTerminalAction("ActionSigned"), false)
+    assert.strictEqual(CoreSpec.isTerminalAction("ActionUnknown"), false)
+  })
+
+  it('encodes and decodes base58 bijectively including leading and all-zero 32-byte keys (spec/core/index.md, "Actors, assets, directions, and Steward-only custody are closed enumerations")', () => {
+    assert.strictEqual(encodeBase58(new Uint8Array(0)), "")
+    const zeroKey = new Uint8Array(32)
+    assert.strictEqual(encodeBase58(zeroKey), SYSTEM_PROGRAM)
+    assert.deepStrictEqual(decodeBase58(SYSTEM_PROGRAM), zeroKey)
+
+    const prefixed = new Uint8Array(32)
+    prefixed[0] = 0
+    prefixed[1] = 0
+    prefixed[2] = 1
+    prefixed[31] = 255
+    const encoded = encodeBase58(prefixed)
+    assert.strictEqual(encoded.startsWith("11"), true)
+    assert.deepStrictEqual(decodeBase58(encoded), prefixed)
+
+    const jupBytes = decodeBase58(JUPITER_PROGRAM)
+    assert.strictEqual(jupBytes.length, 32)
+    assert.strictEqual(encodeBase58(jupBytes), JUPITER_PROGRAM)
+
+    assert.throws(() => decodeBase58(""), /non-empty/)
+    assert.throws(() => decodeBase58("0OIl"), /Invalid base58/)
+  })
+
+  it('enforces exact 32-byte base58 length in isWalletAddress and validates brand constructors (spec/core/index.md, "Actors, assets, directions, and Steward-only custody are closed enumerations")', () => {
+    assert.strictEqual(isWalletAddress(SYSTEM_PROGRAM), true)
+    assert.strictEqual(isWalletAddress(JUPITER_PROGRAM), true)
+    assert.strictEqual(isWalletAddress(ORCA_WHIRLPOOL_PROGRAM), true)
+    assert.strictEqual<string | undefined>(parseWalletAddress(USDC_MINT), USDC_MINT)
+
+    const thirtyOneBytes = encodeBase58(new Uint8Array(31).fill(0x7f))
+    const thirtyThreeBytes = encodeBase58(new Uint8Array(33).fill(0x01))
+    assert.strictEqual(thirtyOneBytes.length >= 32 && thirtyOneBytes.length <= 44, true)
+    assert.strictEqual(isWalletAddress(thirtyOneBytes), false)
+    assert.strictEqual(isWalletAddress(thirtyThreeBytes), false)
+    assert.strictEqual(parseWalletAddress("1".repeat(33)), undefined)
+    assert.strictEqual(isWalletAddress("not-a-pubkey"), false)
+
+    assert.strictEqual(asSignatureString("5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"), "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp")
+    assert.strictEqual(asSessionToken("tok_abc123"), "tok_abc123")
+    assert.strictEqual(asPairingCode("pair_code_1"), "pair_code_1")
+    assert.strictEqual(asPolicyId("rule-spend-cap"), "rule-spend-cap")
+    assert.strictEqual(asAgentId("agent-1"), "agent-1")
+    assert.strictEqual(asTenantId("open-scouter-offline"), "open-scouter-offline")
+
+    assert.throws(() => asSignatureString(""), /Invalid SignatureString/)
+    assert.throws(() => asSignatureString("bad sig"), /Invalid SignatureString/)
+    assert.throws(() => asSessionToken(""), /Invalid SessionToken/)
+    assert.throws(() => asPairingCode("bad code"), /Invalid PairingCode/)
+    assert.throws(() => asPolicyId(""), /Invalid PolicyId/)
+    assert.throws(() => asAgentId("bad/agent"), /Invalid AgentId/)
+    assert.throws(() => asTenantId(""), /Invalid TenantId/)
+  })
+
+  it('provides a canonical verified KNOWN_SOLANA_TOKENS registry and lookup helper (spec/core/index.md, "Actors, assets, directions, and Steward-only custody are closed enumerations")', () => {
+    assert.strictEqual(Object.keys(KNOWN_SOLANA_TOKENS).length, 13)
+    assert.strictEqual(Object.keys(KNOWN_SOLANA_TOKENS_BY_MINT).length, 12)
+    for (const token of Object.values(KNOWN_SOLANA_TOKENS)) {
+      assert.strictEqual(isWalletAddress(token.mint), true)
+      assert.strictEqual(Number.isInteger(token.decimals) && token.decimals >= 0, true)
+    }
+    assert.strictEqual(findKnownSolanaToken("sol")?.mint, WRAPPED_SOL_MINT)
+    assert.strictEqual(findKnownSolanaToken("WSOL")?.decimals, 9)
+    assert.strictEqual(findKnownSolanaToken("$bonk")?.mint, BONK_MINT)
+    assert.strictEqual(findKnownSolanaToken("$bonk")?.decimals, 5)
+    assert.strictEqual(findKnownSolanaToken("@JitoSOL")?.mint, JITOSOL_MINT)
+    assert.strictEqual(findKnownSolanaToken(JUP_MINT)?.symbol, "JUP")
+    assert.strictEqual(findKnownSolanaToken("USD Coin")?.mint, USDC_MINT)
+    assert.strictEqual(findKnownSolanaToken(""), undefined)
+    assert.strictEqual(findKnownSolanaToken("UNKNOWN_TOKEN_XYZ"), undefined)
+    assert.strictEqual(findKnownSolanaToken("constructor"), undefined)
+    assert.strictEqual(findKnownSolanaToken("toString"), undefined)
+    assert.strictEqual(findKnownSolanaToken("__proto__"), undefined)
+    assert.strictEqual(findKnownSolanaToken("valueOf"), undefined)
+  })
+})

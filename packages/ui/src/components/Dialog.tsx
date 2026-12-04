@@ -25,11 +25,10 @@ export const DialogClose = DialogPrimitive.Close;
 export function DialogContent({ closeLabel = "Close", className, children, ...props }: DialogContentProps) {
   return (
     <DialogPrimitive.Portal>
-      <DialogPrimitive.Overlay className="fixed inset-0 bg-foreground/50" />
+      <DialogPrimitive.Overlay className="fixed inset-0 z-overlay bg-background/80 backdrop-blur-xs" />
       <DialogPrimitive.Content
-        aria-describedby={undefined}
         className={cn(
-          "fixed top-1/2 left-1/2 flex w-full max-w-md -translate-1/2 flex-col gap-4 rounded-lg border border-border bg-popover p-6 text-popover-foreground shadow-lg outline-none",
+          "fixed top-1/2 left-1/2 z-modal flex w-full max-w-md -translate-1/2 flex-col gap-4 rounded-lg border border-border bg-popover p-6 text-popover-foreground shadow-lg outline-none",
           className,
         )}
         {...props}
@@ -37,7 +36,10 @@ export function DialogContent({ closeLabel = "Close", className, children, ...pr
         {children}
         <DialogPrimitive.Close
           aria-label={closeLabel}
-          className={cn(focusRing, "absolute top-4 right-4 rounded-sm text-muted-foreground hover:text-foreground")}
+          className={cn(
+            focusRing,
+            "absolute top-2 right-2 inline-flex size-11 items-center justify-center rounded-sm text-muted-foreground transition-colors motion-reduce:transition-none hover:text-foreground",
+          )}
         >
           <svg aria-hidden viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" className="size-4">
             <path d="m3 3 10 10M13 3 3 13" />

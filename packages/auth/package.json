@@ -18,7 +18,6 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@electric-sql/pglite": "catalog:",
     "@open-scouter/core": "workspace:*",
     "effect": "catalog:",
     "vibelang-runtime": "catalog:"
@@ -30,7 +29,7 @@
     "typescript": "catalog:",
     "vibelang": "catalog:",
     "vibelang-vite": "catalog:",
-    "vibestack": "https://github.com/lalalune/vibestack/releases/download/v0.2.1/vibestack-0.2.1.tgz",
+    "vibestack": "https://github.com/lalalune/vibestack/releases/download/v0.3.0/vibestack-0.3.0.tgz",
     "vite": "catalog:",
     "vitest": "catalog:"
   }

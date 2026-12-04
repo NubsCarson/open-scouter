@@ -42,7 +42,7 @@ export function SelectContent({ className, children, position = "popper", ...pro
     <SelectPrimitive.Portal>
       <SelectPrimitive.Content
         position={position}
-        className={cn("z-50 min-w-32 overflow-hidden rounded-md border border-border bg-popover text-popover-foreground shadow-md", className)}
+        className={cn("z-popover min-w-32 overflow-hidden rounded-md border border-border bg-popover text-popover-foreground shadow-md", className)}
         {...props}
       >
         <SelectPrimitive.Viewport className="p-1">{children}</SelectPrimitive.Viewport>

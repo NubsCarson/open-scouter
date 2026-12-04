@@ -259,9 +259,36 @@ export type NlSwapParseResult =
   | { readonly status: "clarify"; readonly question: string; readonly missingFields: readonly string[] }
   | { readonly status: "rejected"; readonly reason: string }
 
+export interface BridgePolicySummaryDto {
+  readonly owner: WalletAddress
+  readonly signer: WalletAddress | null
+  readonly custody: CustodyMode
+  readonly policy_version: string
+  readonly caps: StewardPolicyCaps
+}
+
+export interface PendingApprovalSummaryDto {
+  readonly plan_id: PlanId
+  readonly status: "pending_approval"
+  readonly expires_at: string
+  readonly venue: string
+  readonly input_asset: string
+  readonly output_asset: string
+  readonly input_amount: string
+  readonly minimum_output: string
+  readonly slippage_bps: number
+}
+
+export interface PendingApprovalsResponseDto {
+  readonly pending: readonly PendingApprovalSummaryDto[]
+}
+
 export interface NlSwapPlanRequest {
   readonly text: string
   readonly mode?: "offline-fixture" | "live-quote"
+  readonly channel?: ChatChannel
+  readonly conversation?: string
+  readonly idempotency_key?: string
 }
 
 export interface LiveQuotePreviewDto {

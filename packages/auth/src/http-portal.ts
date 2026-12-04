@@ -11,6 +11,12 @@ import {
   validateLoopbackRequest,
 } from "./http-guard.ts"
 
+const CONTENT_LENGTH_RE = /^\d+$/
+const SERVER_REQUEST_TIMEOUT_MS = 15_000
+const SERVER_HEADERS_TIMEOUT_MS = 10_000
+const SERVER_KEEP_ALIVE_TIMEOUT_MS = 5_000
+const MAX_PORTAL_BODY_BYTES = 4096
+
 export interface AccountPortalOperations {
   readonly origin: string
   getAccount(authorizationHeader: string): Promise<AccountInfoDto | null>
@@ -19,13 +25,13 @@ export interface AccountPortalOperations {
     browserSecret: string,
   ): Promise<
     | { readonly ok: true; readonly data: LoginBeginResponseDto }
-    | { readonly ok: false; readonly status: 400 | 403 | 409 | 503; readonly error: string }
+    | { readonly ok: false; readonly status: 400 | 403 | 409 | 429 | 503; readonly error: string }
   >
   exchangeLogin(
     browserSecret: string,
   ): Promise<
     | { readonly ok: true; readonly status: 200 | 202; readonly data: LoginExchangeResponseDto }
-    | { readonly ok: false; readonly status: 400 | 403 | 409 | 410; readonly error: string }
+    | { readonly ok: false; readonly status: 400 | 403 | 409 | 410 | 429; readonly error: string }
   >
   logout(
     authorizationHeader: string,
@@ -111,7 +117,7 @@ export async function handleAccountPortalRequest(
       contentType: req.headers["content-type"],
       contentLengthHeader: req.headers["content-length"],
       rawBody: req.rawBody ?? "",
-      maxBytes: 4096,
+      maxBytes: MAX_PORTAL_BODY_BYTES,
     })
     if (!parsed.ok) {
       return jsonReply({ error: parsed.error }, parsed.status)
@@ -145,31 +151,47 @@ export async function handleAccountPortalRequest(
   }
 }
 
+class BodyReadError extends Error {
+  readonly status: 400 | 413
+  constructor(status: 400 | 413, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
 function readNodeRequestBody(req: IncomingMessage, maxBytes: number): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
     let total = 0
     let settled = false
+    const done = (fn: () => void) => {
+      if (settled) return
+      settled = true
+      fn()
+    }
     req.on("data", (chunk: Buffer) => {
       if (settled) return
       total += chunk.length
       if (total > maxBytes) {
-        settled = true
         req.pause()
-        reject(new Error("Request too large"))
+        done(() => reject(new BodyReadError(413, "Request too large")))
         return
       }
       chunks.push(chunk)
     })
     req.on("end", () => {
-      if (settled) return
-      settled = true
-      resolve(Buffer.concat(chunks).toString("utf8"))
+      done(() => resolve(Buffer.concat(chunks).toString("utf8")))
     })
-    req.on("error", (err) => {
-      if (settled) return
-      settled = true
-      reject(err)
+    req.on("aborted", () => {
+      done(() => reject(new BodyReadError(400, "Request aborted")))
+    })
+    req.on("close", () => {
+      if (!req.complete) {
+        done(() => reject(new BodyReadError(400, "Request closed")))
+      }
+    })
+    req.on("error", () => {
+      done(() => reject(new BodyReadError(400, "Request error")))
     })
   })
 }
@@ -196,8 +218,18 @@ export async function startLoopbackAccountHttpServer(
       if (req.method === "POST" || req.method === "PUT" || req.method === "PATCH") {
         const declaredLength = headers["content-length"]
         if (declaredLength !== undefined) {
-          const parsedLength = Number(declaredLength)
-          if (!Number.isFinite(parsedLength) || parsedLength > 4096) {
+          const trimmed = declaredLength.trim()
+          if (!CONTENT_LENGTH_RE.test(trimmed)) {
+            res.writeHead(400, {
+              ...ACCOUNT_SECURITY_HEADERS,
+              "Content-Type": "application/json",
+              Connection: "close",
+            })
+            res.end(JSON.stringify({ error: "Invalid Content-Length" }))
+            return
+          }
+          const parsedLength = Number(trimmed)
+          if (!Number.isSafeInteger(parsedLength) || parsedLength > MAX_PORTAL_BODY_BYTES) {
             res.writeHead(413, {
               ...ACCOUNT_SECURITY_HEADERS,
               "Content-Type": "application/json",
@@ -208,14 +240,17 @@ export async function startLoopbackAccountHttpServer(
           }
         }
         try {
-          rawBody = await readNodeRequestBody(req, 4096)
-        } catch {
-          res.writeHead(413, {
+          rawBody = await readNodeRequestBody(req, MAX_PORTAL_BODY_BYTES)
+        } catch (error) {
+          if (res.writableEnded || res.destroyed) return
+          const status = error instanceof BodyReadError ? error.status : 400
+          const message = error instanceof BodyReadError ? error.message : "Invalid request"
+          res.writeHead(status, {
             ...ACCOUNT_SECURITY_HEADERS,
             "Content-Type": "application/json",
             Connection: "close",
           })
-          res.end(JSON.stringify({ error: "Request too large" }))
+          res.end(JSON.stringify({ error: message }))
           return
         }
       }
@@ -225,11 +260,21 @@ export async function startLoopbackAccountHttpServer(
         headers,
         rawBody,
       })
-      res.writeHead(reply.status, reply.headers)
-      res.end(reply.body)
+      if (!res.writableEnded && !res.destroyed) {
+        res.writeHead(reply.status, reply.headers)
+        res.end(reply.body)
+      }
     }
-    void run()
+    void run().catch(() => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.writeHead(503, { ...ACCOUNT_SECURITY_HEADERS, "Content-Type": "application/json" })
+        res.end(JSON.stringify({ error: "Account service unavailable. Try again." }))
+      }
+    })
   })
+  server.requestTimeout = SERVER_REQUEST_TIMEOUT_MS
+  server.headersTimeout = SERVER_HEADERS_TIMEOUT_MS
+  server.keepAliveTimeout = SERVER_KEEP_ALIVE_TIMEOUT_MS
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject)

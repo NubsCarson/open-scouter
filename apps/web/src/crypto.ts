@@ -1,23 +1,14 @@
-import { WRAPPED_SOL_MINT, type MessageDigest, type WalletAddress } from "@open-scouter/core";
+import {
+  encodeBase58,
+  findKnownSolanaToken,
+  parseWalletAddress,
+  type MessageDigest,
+  type WalletAddress,
+} from "@open-scouter/core";
 
-const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 
-export function encodeBase58(bytes: Uint8Array): string {
-  let value = 0n;
-  for (const byte of bytes) {
-    value = (value << 8n) + BigInt(byte);
-  }
-  let encoded = "";
-  while (value > 0n) {
-    encoded = BASE58_ALPHABET[Number(value % 58n)] + encoded;
-    value /= 58n;
-  }
-  for (const byte of bytes) {
-    if (byte !== 0) break;
-    encoded = `1${encoded}`;
-  }
-  return encoded || "1";
-}
+export { encodeBase58 };
 
 export function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
@@ -57,8 +48,16 @@ export async function sha256Hex(bytes: Uint8Array<ArrayBuffer>): Promise<Message
 export async function verifyBase64MessageDigest(
   messageBytesBase64: string,
   expectedSha256: string,
-): Promise<{ readonly matches: boolean; readonly computedSha256: MessageDigest }> {
-  const decoded = base64ToBytes(messageBytesBase64);
+): Promise<{ readonly matches: boolean; readonly computedSha256: MessageDigest | null }> {
+  if (!SHA256_HEX_RE.test(expectedSha256)) {
+    return { matches: false, computedSha256: null };
+  }
+  let decoded: Uint8Array<ArrayBuffer>;
+  try {
+    decoded = base64ToBytes(messageBytesBase64);
+  } catch {
+    return { matches: false, computedSha256: null };
+  }
   const computedSha256 = await sha256Hex(decoded);
   return {
     matches: computedSha256 === expectedSha256.toLowerCase(),
@@ -70,13 +69,19 @@ export function formatAssetAmount(atoms: string, mint: string): string {
   const negative = atoms.startsWith("-");
   const unsigned = negative ? atoms.slice(1) : atoms;
   const digits = /^\d+$/.test(unsigned) ? unsigned : "0";
-  const decimals = mint === WRAPPED_SOL_MINT ? 9 : 6;
+  const sign = negative ? "-" : "";
+  const token = findKnownSolanaToken(mint);
+  if (!token) {
+    return `${sign}${digits} atoms (${shortAddress(mint)})`;
+  }
+  const decimals = token.decimals;
+  if (decimals === 0) {
+    return `${sign}${digits} ${token.symbol}`;
+  }
   const padded = digits.padStart(decimals + 1, "0");
   const whole = padded.slice(0, -decimals);
   const fractional = padded.slice(-decimals).replace(/0+$/, "");
-  const sign = negative ? "-" : "";
-  const symbol = mint === WRAPPED_SOL_MINT ? "SOL" : "USDC";
-  return `${sign}${whole}${fractional ? `.${fractional}` : ""} ${symbol}`;
+  return `${sign}${whole}${fractional ? `.${fractional}` : ""} ${token.symbol}`;
 }
 
 export function formatLamportsInteger(lamports: string): string {
@@ -97,6 +102,21 @@ export interface BrowserOwnerIdentity {
   readonly signChallengeMessage: (message: string) => Promise<string>;
 }
 
+export interface BrowserOwnerIdentityOptions {
+  readonly allowLocalFallback?: boolean;
+}
+
+function isCryptoKeyPair(value: unknown): value is CryptoKeyPair {
+  if (typeof value !== "object" || value === null) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record.publicKey === "object" &&
+    record.publicKey !== null &&
+    typeof record.privateKey === "object" &&
+    record.privateKey !== null
+  );
+}
+
 async function openIdentityDb(namespace: string): Promise<IDBDatabase | null> {
   if (typeof indexedDB === "undefined") return null;
   return new Promise((resolve) => {
@@ -109,49 +129,81 @@ async function openIdentityDb(namespace: string): Promise<IDBDatabase | null> {
       };
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => resolve(null);
+      request.onblocked = () => resolve(null);
     } catch {
       resolve(null);
     }
   });
 }
 
+async function readExistingKeyPair(db: IDBDatabase): Promise<CryptoKeyPair | null> {
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction("keys", "readonly");
+      const store = tx.objectStore("keys");
+      const request = store.get("owner");
+      request.onsuccess = () => resolve(isCryptoKeyPair(request.result) ? request.result : null);
+      request.onerror = () => resolve(null);
+      tx.onabort = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function storeKeyPairIfAbsent(db: IDBDatabase, candidate: CryptoKeyPair): Promise<CryptoKeyPair> {
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction("keys", "readwrite");
+      const store = tx.objectStore("keys");
+      const request = store.get("owner");
+      let chosen: CryptoKeyPair = candidate;
+      request.onsuccess = () => {
+        if (isCryptoKeyPair(request.result)) {
+          chosen = request.result;
+        } else {
+          store.put(candidate, "owner");
+        }
+      };
+      tx.oncomplete = () => resolve(chosen);
+      tx.onabort = () => resolve(candidate);
+      tx.onerror = () => resolve(candidate);
+    } catch {
+      resolve(candidate);
+    }
+  });
+}
+
 async function loadOrStoreEd25519KeyPair(namespace: string): Promise<CryptoKeyPair | null> {
   if (!globalThis.crypto?.subtle) return null;
+  const db = await openIdentityDb(namespace);
   try {
-    const candidate = await globalThis.crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]);
-    const db = await openIdentityDb(namespace);
-    if (!db) return candidate;
-    try {
-      return await new Promise<CryptoKeyPair>((resolve) => {
-        const tx = db.transaction("keys", "readwrite");
-        const store = tx.objectStore("keys");
-        const request = store.get("owner");
-        let chosen: CryptoKeyPair = candidate;
-        request.onsuccess = () => {
-          const existing = request.result as CryptoKeyPair | undefined;
-          if (existing?.publicKey && existing?.privateKey) {
-            chosen = existing;
-          } else {
-            store.add(candidate, "owner");
-          }
-        };
-        tx.oncomplete = () => resolve(chosen);
-        tx.onabort = () => resolve(candidate);
-        tx.onerror = () => resolve(candidate);
-      });
-    } finally {
-      db.close();
+    if (db) {
+      const existing = await readExistingKeyPair(db);
+      if (existing) return existing;
     }
+    const candidate = await globalThis.crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]);
+    if (!db) return candidate;
+    return await storeKeyPairIfAbsent(db, candidate);
   } catch {
     return null;
+  } finally {
+    db?.close();
   }
 }
 
-export async function createBrowserOwnerIdentity(namespace: string): Promise<BrowserOwnerIdentity> {
+export async function createBrowserOwnerIdentity(
+  namespace: string,
+  options: BrowserOwnerIdentityOptions = {},
+): Promise<BrowserOwnerIdentity> {
   const keyPair = await loadOrStoreEd25519KeyPair(namespace);
   if (keyPair) {
     const rawPublicKey = new Uint8Array(await globalThis.crypto.subtle.exportKey("raw", keyPair.publicKey));
-    const wallet = encodeBase58(rawPublicKey) as WalletAddress;
+    const encodedWallet = encodeBase58(rawPublicKey);
+    const wallet = parseWalletAddress(encodedWallet);
+    if (!wallet) {
+      throw new Error("Generated Ed25519 public key did not encode to a valid 32-byte Solana address.");
+    }
     const encoder = new TextEncoder();
     return {
       wallet,
@@ -163,9 +215,15 @@ export async function createBrowserOwnerIdentity(namespace: string): Promise<Bro
       },
     };
   }
+  if (options.allowLocalFallback !== true) {
+    throw new Error("Browser WebCrypto Ed25519 is required to authenticate live sessions on loopback.");
+  }
   const fallbackBytes = new Uint8Array(32);
   globalThis.crypto.getRandomValues(fallbackBytes);
-  const wallet = encodeBase58(fallbackBytes) as WalletAddress;
+  const wallet = parseWalletAddress(encodeBase58(fallbackBytes));
+  if (!wallet) {
+    throw new Error("Unable to generate a local browser identity.");
+  }
   return {
     wallet,
     signChallengeMessage: async (message: string) => {

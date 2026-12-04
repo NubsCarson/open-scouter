@@ -3,6 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import {
   AuthError,
   CustodyError,
@@ -23,11 +24,13 @@ import {
   type AgentWalletResponseDto,
   type AuthHandle,
   type BridgeEventResponseDto,
+  type BridgePolicySummaryDto,
   type CustodyHandle,
   type CustodyPoliciesResponseDto,
   type CustodyPolicyResponseDto,
   type MarketTokenSnapshot,
   type NlSwapPlanResponse,
+  type PendingApprovalsResponseDto,
   type PolicyAuditEvent,
   type PortfolioSnapshot,
   type ProtocolTvlSnapshot,
@@ -60,6 +63,7 @@ import {
   chainJournalFromLocalChain,
   createLoopbackHttpServer,
   encodeBase64,
+  inSqliteTransaction,
   makeLedgerHandle,
   type ChainJournalAdapter,
 } from "../src/index.vibe";
@@ -1593,6 +1597,9 @@ describe('Durable SQLite swap ledger and loopback API T01-T08 (spec/ledger/index
       expect(liveQuoteRes.status).toBe(200);
       const liveQuoteBody = liveQuoteRes.json as NlSwapPlanResponse;
       expect(liveQuoteBody.parse.status).toBe("ready");
+      if (liveQuoteBody.parse.status === "ready") {
+        expect(liveQuoteBody.parse.intent.venue).toBe(liveQuoteBody.liveQuote?.venue);
+      }
       expect(liveQuoteBody.liveQuote?.mainnetSendEnabled).toBe(false);
       expect(liveQuoteBody.liveQuote?.minimumOutputAtomic).toBe("551783240");
       expect(liveQuoteBody.liveQuote?.verificationTier).toBe("general-jupiter-sim");
@@ -1740,6 +1747,267 @@ describe('Durable SQLite swap ledger and loopback API T01-T08 (spec/ledger/index
       });
       expect(chatNlQuote.status).toBe(200);
       expect((chatNlQuote.json as BridgeEventResponseDto).plan_id).toBeDefined();
+    } finally {
+      await server.close();
+      chain.close();
+      db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('T10: enforces rollback error preservation, expired_unlanded immutability, symlink/CSP/chunked hardening, and read-only /v1/policy + pending_approval bridge routes (spec/ledger/index.md, "Ledger safety invariants, step properties, and witnesses")', async () => {
+    const memDb = new DatabaseSync(":memory:");
+    expect(() =>
+      inSqliteTransaction(memDb, () => {
+        memDb.close();
+        throw new Error("primary-sqlite-failure");
+      }),
+    ).toThrow("primary-sqlite-failure");
+
+    const dir = makeTempDir("open-scouter-t10-");
+    const staticDir = path.join(dir, "public");
+    fs.mkdirSync(staticDir, { recursive: true });
+    fs.writeFileSync(path.join(staticDir, "hello.txt"), "safe-static-asset", "utf8");
+    const outsideSecret = path.join(dir, "secret.txt");
+    fs.writeFileSync(outsideSecret, "must-never-leak", "utf8");
+    fs.symlinkSync(outsideSecret, path.join(staticDir, "escape.txt"));
+
+    const db = new LedgerDatabase(dir);
+    const chain = await LocalChain.create("sol-to-usdc", {
+      fixturesDir,
+      journalPath: path.join(dir, "chain.sqlite3"),
+    });
+    const custody = makeTestCustody();
+    const bridgeKey = "t10-bridge-key-0123456789abcdef0123456789";
+
+    let fakeHeight = 0;
+    let fakeOutcome: "success" | "failed" | null = null;
+    const baseJournal = chainJournalFromLocalChain(chain);
+    const customJournal: ChainJournalAdapter = {
+      lookupTables: baseJournal.lookupTables,
+      finalizedHeight: () => fakeHeight,
+      getTransactionOutcome: () => fakeOutcome,
+      getReceiptMetadata: () => null,
+      isJournalUnavailable: () => false,
+    };
+
+    const ownerKp = generateKeypair();
+    const baseChainHandle = makeSolanaChainHandle(chain);
+    const failOnceChainHandle = {
+      ...baseChainHandle,
+      broadcastSignedTransaction: () => Effect.fail(new Error("simulated network drop") as never),
+    };
+    const ledgerForExpiry = makeLedgerHandle(failOnceChainHandle, custody.handle, {
+      db,
+      journal: customJournal,
+    });
+    const summary = await Effect.runPromise(custody.handle.provision(ownerKp.wallet));
+    const expiryPlan = await Effect.runPromise(
+      ledgerForExpiry.createPlan(
+        ownerKp.wallet,
+        parseIdempotencyKey("t10-expiry-plan")!,
+        SOL_TO_USDC_INTENT,
+        summary.signer,
+      ),
+    );
+    const stuckAction = await Effect.runPromise(
+      ledgerForExpiry.approveStewardPlan(
+        ownerKp.wallet,
+        expiryPlan.plan_id,
+        parseIdempotencyKey("t10-expiry-approve")!,
+        expiryPlan.message_sha256,
+      ),
+    );
+    expect(stuckAction.state).toBe("unknown");
+
+    chain.expireBlockhash();
+    fakeHeight = expiryPlan.last_valid_block_height + 1;
+    const expired = await Effect.runPromise(ledgerForExpiry.getAction(ownerKp.wallet, stuckAction.action_id));
+    expect(expired.state).toBe("expired_unlanded");
+
+    fakeOutcome = "success";
+    const stillExpired = await Effect.runPromise(ledgerForExpiry.getAction(ownerKp.wallet, stuckAction.action_id));
+    expect(stillExpired.state).toBe("expired_unlanded");
+    expect(db.claimBroadcastAttempt(stuckAction.action_id, Math.floor(Date.now() / 1000), 10)).toBe(false);
+
+    const liveLedger = makeLedgerHandle(baseChainHandle, custody.handle, {
+      db,
+      journal: baseJournal,
+    });
+    const auth = makeTestAuth();
+    const server = await createLoopbackHttpServer({
+      port: 0,
+      bridgeKey,
+      db,
+      staticDir,
+      ports: {
+        chain: baseChainHandle,
+        custody: custody.handle,
+        ledger: liveLedger,
+        auth: auth.handle,
+      },
+    });
+
+    try {
+      const safeAsset = await sendHttpRequest({ port: server.port, method: "GET", path: "/hello.txt" });
+      expect(safeAsset.status).toBe(200);
+      expect(safeAsset.json).toBe("safe-static-asset");
+
+      const symlinkEscape = await sendHttpRequest({ port: server.port, method: "GET", path: "/escape.txt" });
+      expect(symlinkEscape.status).toBe(401);
+      expect(JSON.stringify(symlinkEscape.json)).not.toContain("must-never-leak");
+
+      const skillRes = await sendHttpRequest({ port: server.port, method: "GET", path: "/SKILL.md" });
+      expect(skillRes.status).toBe(200);
+      expect(skillRes.headers["content-security-policy"]).toBe("default-src 'none'; frame-ancestors 'none'");
+      const skillText = String(skillRes.json);
+      expect(skillText).toContain('"-s"');
+      expect(skillText).toContain("/?review=");
+      expect(skillText).toContain("general-jupiter-sim");
+
+      const ch = await sendHttpRequest({
+        port: server.port,
+        method: "POST",
+        path: "/v1/challenges",
+        body: { wallet: ownerKp.wallet },
+      });
+      const challenge = ch.json as { nonce: string; message: string };
+      const sig = encodeBase64(ownerKp.signBytes(Buffer.from(challenge.message, "utf8")));
+      const sess = await sendHttpRequest({
+        port: server.port,
+        method: "POST",
+        path: "/v1/sessions",
+        body: { nonce: challenge.nonce, signature: sig },
+      });
+      const ownerToken = (sess.json as { session_token: string }).session_token;
+
+      const pendingPlanRes = await sendHttpRequest({
+        port: server.port,
+        method: "POST",
+        path: "/v1/swap-plans",
+        token: ownerToken,
+        body: {
+          wallet: ownerKp.wallet,
+          network: "offline-fixture",
+          idempotency_key: "t10-pending-plan",
+          ...SOL_TO_USDC_INTENT,
+        },
+      });
+      expect(pendingPlanRes.status).toBe(201);
+      const pendingPlan = pendingPlanRes.json as SwapPlanReviewDto;
+
+      const ownerPolicyRes = await sendHttpRequest({
+        port: server.port,
+        method: "GET",
+        path: "/v1/policy",
+        token: ownerToken,
+      });
+      expect(ownerPolicyRes.status).toBe(200);
+      const ownerPolicy = ownerPolicyRes.json as BridgePolicySummaryDto;
+      expect(ownerPolicy.owner).toBe(ownerKp.wallet);
+      expect(ownerPolicy.custody).toBe("steward");
+      expect(ownerPolicy.caps.maxSlippageBps).toBe(DEFAULT_STEWARD_POLICY_CAPS.maxSlippageBps);
+
+      const ownerPendingRes = await sendHttpRequest({
+        port: server.port,
+        method: "GET",
+        path: "/v1/actions?state=pending_approval",
+        token: ownerToken,
+      });
+      expect(ownerPendingRes.status).toBe(200);
+      const ownerPending = ownerPendingRes.json as PendingApprovalsResponseDto;
+      expect(ownerPending.pending.map((item) => item.plan_id)).toEqual([pendingPlan.plan_id]);
+      expect(ownerPending.pending[0]?.status).toBe("pending_approval");
+
+      expect(
+        (await sendHttpRequest({ port: server.port, method: "GET", path: "/v1/policy", token: bridgeKey })).status,
+      ).toBe(401);
+      expect(
+        (
+          await sendHttpRequest({
+            port: server.port,
+            method: "GET",
+            path: "/v1/actions?state=pending_approval",
+            token: bridgeKey,
+          })
+        ).status,
+      ).toBe(401);
+
+      const pairCode = await sendHttpRequest({
+        port: server.port,
+        method: "POST",
+        path: "/v1/pairing-codes",
+        token: ownerToken,
+        body: { channel: "telegram" },
+      });
+      const cmd = (pairCode.json as { command: string }).command;
+      await sendHttpRequest({
+        port: server.port,
+        method: "POST",
+        path: "/v1/bridge",
+        token: bridgeKey,
+        body: { channel: "telegram", conversation: "88:1", event_id: "1", text: cmd },
+      });
+
+      const bridgePolicyRes = await sendHttpRequest({
+        port: server.port,
+        method: "GET",
+        path: "/v1/policy?channel=telegram&conversation=88:1",
+        token: bridgeKey,
+      });
+      expect(bridgePolicyRes.status).toBe(200);
+      expect((bridgePolicyRes.json as BridgePolicySummaryDto).owner).toBe(ownerKp.wallet);
+
+      const bridgePendingRes = await sendHttpRequest({
+        port: server.port,
+        method: "GET",
+        path: "/v1/actions?state=pending_approval&channel=telegram&conversation=88:1",
+        token: bridgeKey,
+      });
+      expect(bridgePendingRes.status).toBe(200);
+      expect((bridgePendingRes.json as PendingApprovalsResponseDto).pending.map((p) => p.plan_id)).toEqual([
+        pendingPlan.plan_id,
+      ]);
+
+      expect(
+        (await sendHttpRequest({ port: server.port, method: "GET", path: "/v1/actions", token: bridgeKey })).status,
+      ).toBe(401);
+      expect(
+        (
+          await sendHttpRequest({
+            port: server.port,
+            method: "PUT",
+            path: "/v1/custody/policy",
+            token: bridgeKey,
+            body: { caps: DEFAULT_STEWARD_POLICY_CAPS },
+          })
+        ).status,
+      ).toBe(401);
+
+      const chunked422 = await new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: server.port,
+            path: "/v1/challenges",
+            method: "POST",
+            headers: {
+              Host: `127.0.0.1:${server.port}`,
+              Origin: server.origin,
+              "Content-Type": "application/json",
+              "Transfer-Encoding": "chunked",
+            },
+          },
+          (res) => {
+            res.resume();
+            res.on("end", () => resolve(res.statusCode ?? 0));
+          },
+        );
+        req.on("error", reject);
+        req.write(Buffer.alloc(20_000, 0x61));
+        req.end();
+      });
+      expect(chunked422).toBe(422);
     } finally {
       await server.close();
       chain.close();

@@ -1,6 +1,6 @@
 // spec/agent/index.md, "Story: Isolate agent secrets, enforce sender authorization, and require receipts for memory writes"
 import { randomUUID } from "node:crypto"
-import { rm } from "node:fs/promises"
+import { readFile, rm } from "node:fs/promises"
 import { join } from "node:path"
 import { PGlite } from "@electric-sql/pglite"
 import type { MemoryEffectReceipt } from "./memory-intent.ts"
@@ -144,6 +144,12 @@ export class PGliteMemoryStore {
     this.dataDir = dataDir
   }
 
+  private assertOpen(): void {
+    if (this.closed) {
+      throw new Error("Memory store is closed")
+    }
+  }
+
   async initialize(agentName = "Open Scouter"): Promise<void> {
     await this.db.exec(`
       CREATE TABLE IF NOT EXISTS agents (
@@ -197,6 +203,7 @@ export class PGliteMemoryStore {
         metadata jsonb DEFAULT '{}'::jsonb NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_memories_type_room ON memories (type, room_id);
+      CREATE INDEX IF NOT EXISTS idx_memories_scope_recent ON memories (type, agent_id, room_id, entity_id, created_at DESC);
       CREATE TABLE IF NOT EXISTS cache (
         key text NOT NULL,
         agent_id uuid NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
@@ -232,6 +239,7 @@ export class PGliteMemoryStore {
   }
 
   async ensureScope(scope: MemoryScope): Promise<{ readonly roomId: string; readonly entityId: string }> {
+    this.assertOpen()
     const roomId = normalizeUuid(scope.roomId)
     const entityId = normalizeUuid(scope.entityId)
     await this.ensureRoom(roomId, scope.roomName, scope.channelId)
@@ -244,6 +252,7 @@ export class PGliteMemoryStore {
     input: SaveMessageInput,
     knownSecrets?: readonly string[],
   ): Promise<StoredMemoryRecord> {
+    this.assertOpen()
     if (containsSensitiveSecret(input.text, knownSecrets)) {
       throw new Error("Refused to persist sensitive secret material in memory store")
     }
@@ -261,6 +270,7 @@ export class PGliteMemoryStore {
       `INSERT INTO memories (id, type, created_at, content, entity_id, agent_id, room_id, "unique", metadata)
        VALUES ($1::uuid, 'messages', $2::timestamp, $3::jsonb, $4::uuid, $5::uuid, $6::uuid, false, $7::jsonb)
        ON CONFLICT (id) DO UPDATE SET content = EXCLUDED.content
+       WHERE memories.agent_id = EXCLUDED.agent_id AND memories.room_id = EXCLUDED.room_id
        RETURNING id, type, agent_id, room_id, entity_id, content, metadata, created_at`,
       [id, createdAt.toISOString(), JSON.stringify(content), senderId, this.agentId, normalized.roomId, JSON.stringify(metadata)],
     )
@@ -272,19 +282,25 @@ export class PGliteMemoryStore {
   }
 
   async listMessages(scope: MemoryScope, limit = 100): Promise<readonly StoredMemoryRecord[]> {
+    this.assertOpen()
     const roomId = normalizeUuid(scope.roomId)
     const result = await this.db.query<MemoryRow>(
       `SELECT id, type, agent_id, room_id, entity_id, content, metadata, created_at
-       FROM memories
-       WHERE type = 'messages' AND agent_id = $1::uuid AND room_id = $2::uuid
-       ORDER BY created_at ASC, id ASC
-       LIMIT $3`,
+       FROM (
+         SELECT id, type, agent_id, room_id, entity_id, content, metadata, created_at
+         FROM memories
+         WHERE type = 'messages' AND agent_id = $1::uuid AND room_id = $2::uuid
+         ORDER BY created_at DESC, id DESC
+         LIMIT $3
+       ) AS recent
+       ORDER BY created_at ASC, id ASC`,
       [this.agentId, roomId, Math.max(1, Math.min(limit, 500))],
     )
     return result.rows.map(mapMemoryRow)
   }
 
   async listFacts(scope: MemoryScope): Promise<readonly StoredMemoryRecord[]> {
+    this.assertOpen()
     const roomId = normalizeUuid(scope.roomId)
     const entityId = normalizeUuid(scope.entityId)
     const result = await this.db.query<MemoryRow>(
@@ -305,6 +321,7 @@ export class PGliteMemoryStore {
   }
 
   async getFactById(scope: MemoryScope, factId: string): Promise<StoredMemoryRecord | null> {
+    this.assertOpen()
     const roomId = normalizeUuid(scope.roomId)
     const entityId = normalizeUuid(scope.entityId)
     const normalizedId = normalizeUuid(factId)
@@ -346,6 +363,7 @@ export class PGliteMemoryStore {
     text: string,
     options?: CreateFactOptions,
   ): Promise<FactMutationResult> {
+    this.assertOpen()
     if (options?.isPhotoTurn) {
       return {
         success: false,
@@ -427,6 +445,7 @@ export class PGliteMemoryStore {
   }
 
   async updateFact(scope: MemoryScope, input: UpdateFactInput): Promise<FactMutationResult> {
+    this.assertOpen()
     if (input.isPhotoTurn) {
       return {
         success: false,
@@ -528,6 +547,7 @@ export class PGliteMemoryStore {
   }
 
   async getCache<T>(key: string): Promise<T | undefined> {
+    this.assertOpen()
     const result = await this.db.query<{ readonly value: T }>(
       `SELECT value FROM cache WHERE key = $1 AND agent_id = $2::uuid`,
       [key, this.agentId],
@@ -536,6 +556,7 @@ export class PGliteMemoryStore {
   }
 
   async setCache(key: string, value: unknown): Promise<void> {
+    this.assertOpen()
     await this.db.query(
       `INSERT INTO cache (key, agent_id, value)
        VALUES ($1, $2::uuid, $3::jsonb)
@@ -551,12 +572,52 @@ export class PGliteMemoryStore {
   }
 }
 
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM"
+  }
+}
+
+async function readLockPid(lockPath: string): Promise<number | null> {
+  try {
+    const raw = (await readFile(lockPath, "utf8")).trim()
+    if (!raw) return null
+    const firstLine = raw.split(/\r?\n/)[0]?.trim() ?? ""
+    const direct = Number.parseInt(firstLine, 10)
+    if (Number.isInteger(direct) && direct > 0 && String(direct) === firstLine) {
+      return direct
+    }
+    const parsed: unknown = JSON.parse(raw)
+    if (typeof parsed === "object" && parsed !== null && "pid" in parsed) {
+      const pid = (parsed as { readonly pid?: unknown }).pid
+      if (typeof pid === "number" && Number.isInteger(pid) && pid > 0) {
+        return pid
+      }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+async function removeStaleLockFile(lockPath: string): Promise<void> {
+  const pid = await readLockPid(lockPath)
+  if (pid !== null && isProcessAlive(pid)) {
+    throw new Error(`PGlite lock file is held by live process ${String(pid)}`)
+  }
+  await rm(lockPath, { force: true })
+}
+
 export async function openPGliteMemoryStore(
   options: OpenPGliteMemoryStoreOptions,
 ): Promise<PGliteMemoryStore> {
   if (options.dataDir && options.cleanStaleLockFiles) {
-    await rm(join(options.dataDir, "postmaster.pid"), { force: true })
-    await rm(join(options.dataDir, "eliza-pglite.lock"), { force: true })
+    await removeStaleLockFile(join(options.dataDir, "postmaster.pid"))
+    await removeStaleLockFile(join(options.dataDir, "eliza-pglite.lock"))
   }
   const db = options.dataDir ? new PGlite(options.dataDir) : new PGlite()
   await db.waitReady

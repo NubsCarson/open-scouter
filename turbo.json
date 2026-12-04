@@ -57,7 +57,7 @@
         "spec/**",
         "src/**",
         "test/**",
-        "!**/{node_modules,dist,.vibe,.cache,.spec-cache,.turbo,generated,storybook-static}/**",
+        "!**/{node_modules,dist,.vibe,.cache,.spec-cache,.turbo,.alchemy,.wrangler,.worktrees,generated,storybook-static}/**",
         "!**/.DS_Store",
         "!**/*.{md,dfy,qnt}"
       ],
@@ -72,7 +72,7 @@
         "!spec/**/*.md",
         "src/**",
         "test/**",
-        "!**/{node_modules,dist,.vibe,.cache,.spec-cache,.turbo,generated,storybook-static}/**",
+        "!**/{node_modules,dist,.vibe,.cache,.spec-cache,.turbo,.alchemy,.wrangler,.worktrees,generated,storybook-static}/**",
         "!**/.DS_Store"
       ],
       "outputs": [".cache/test-result-*.json"]
@@ -131,7 +131,7 @@
         "test/**",
         "apps/**",
         "packages/**",
-        "!**/{node_modules,dist,.vibe,.cache,.spec-cache,.turbo,generated,storybook-static}/**",
+        "!**/{node_modules,dist,.vibe,.cache,.spec-cache,.turbo,.alchemy,.wrangler,.worktrees,generated,storybook-static}/**",
         "!**/.DS_Store",
         "!**/*.{md,dfy,qnt}",
         "!**/spec/**",
@@ -148,7 +148,9 @@
       "inputs": [
         "**/*.css",
         "!.claude/**",
-        "!**/{node_modules,dist,.vibe,.cache,.spec-cache,.turbo,generated,storybook-static}/**",
+        "!.local-deps/**",
+        "!.local-data/**",
+        "!**/{node_modules,dist,.vibe,.cache,.spec-cache,.turbo,.alchemy,.wrangler,.worktrees,generated,storybook-static}/**",
         "!**/.DS_Store",
         "!{apps,packages}/**/gen/**",
         "stylelint.config.js",

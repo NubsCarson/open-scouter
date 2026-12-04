@@ -115,7 +115,7 @@ export function checkStatePermissions(stateDir: string): DoctorCheckResult {
     issues.push(`${resolved} has mode ${(rootStat.mode & 0o777).toString(8)} (expected 700)`);
   }
   const walk = (dir: string, depth: number) => {
-    if (depth > 3) return;
+    if (depth > 5) return;
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const fullPath = path.join(dir, entry.name);
       if (entry.isSymbolicLink()) continue;
@@ -175,7 +175,7 @@ export const doctorCommand = defineCommand({
     const report = await runDoctor({ rootDir: ctx.rootDir, ...(stateDir ? { stateDir } : {}) });
     const lines = report.checks.map((check) => `[${check.ok ? "ok" : "fail"}] ${check.name}: ${check.detail}`);
     if (!report.ok) {
-      return { ok: false, message: "One or more doctor checks failed.", data: report, exitCode: 1 };
+      return { ok: false, message: "One or more doctor checks failed.", data: report, lines, exitCode: 1 };
     }
     return { ok: true, data: report, lines };
   },

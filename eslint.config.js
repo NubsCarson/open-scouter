@@ -12,7 +12,6 @@ export default [
     ignores: [
       ".local-deps/**",
       ".local-data/**",
-      ".wrangler/**",
       "fixtures/**",
       "__pycache__/**",
     ],

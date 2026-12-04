@@ -1,7 +1,7 @@
 {
   "name": "@open-scouter/web",
   "version": "0.2.0",
-  "description": "Unified React workspace for Open Scouter combining Telegram account sign-in, Steward wallet policy, channel pairing, swap review, and receipts.",
+  "description": "Minimal agent-first browser airgap for Open Scouter: /SKILL.md connect, agent deeplinks, Telegram pairing and login, and Steward swap approval and guardrails.",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -37,7 +37,7 @@
     "typescript": "catalog:",
     "vibelang": "catalog:",
     "vibelang-vite": "catalog:",
-    "vibestack": "https://github.com/lalalune/vibestack/releases/download/v0.2.1/vibestack-0.2.1.tgz",
+    "vibestack": "https://github.com/lalalune/vibestack/releases/download/v0.3.0/vibestack-0.3.0.tgz",
     "vite": "catalog:",
     "vitest": "catalog:"
   }

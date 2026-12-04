@@ -9,11 +9,23 @@ import {
   timingSafeEqual,
   verify,
 } from "node:crypto"
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises"
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs"
+import { chmod, lstat, mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
-import type { WalletAddress } from "@open-scouter/core"
-import { decodeBase58, encodeBase58 } from "./base58.ts"
+import {
+  decodeBase58,
+  encodeBase58,
+  isWalletAddress,
+  parseWalletAddress,
+  type WalletAddress,
+} from "@open-scouter/core"
 
 const ED25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex")
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex")
@@ -39,6 +51,10 @@ export interface SessionSigner {
   validateSession(
     assertion: string,
   ): Promise<SessionAssertionClaims | null> | (SessionAssertionClaims | null)
+}
+
+export function isValidSolanaPubkey(value: unknown): value is WalletAddress {
+  return isWalletAddress(value)
 }
 
 export function sha256Hex(value: string): string {
@@ -131,34 +147,91 @@ export function createSyntheticEd25519Identity(): {
   readonly signMessage: (message: string) => string
 } {
   const seed = randomBytes(32)
-  const privateKey = createPrivateKey({
-    key: Buffer.concat([ED25519_PKCS8_PREFIX, seed]),
-    format: "der",
-    type: "pkcs8",
-  })
-  const pubBytes = createPublicKey(privateKey).export({ format: "der", type: "spki" }).subarray(-32)
-  const wallet = encodeBase58(pubBytes) as WalletAddress
-  seed.fill(0)
-  return {
-    wallet,
-    signMessage(message: string): string {
-      return sign(null, Buffer.from(message, "utf8"), privateKey).toString("base64")
-    },
+  const derKey = Buffer.concat([ED25519_PKCS8_PREFIX, seed])
+  try {
+    const privateKey = createPrivateKey({
+      key: derKey,
+      format: "der",
+      type: "pkcs8",
+    })
+    const pubBytes = createPublicKey(privateKey).export({ format: "der", type: "spki" }).subarray(-32)
+    const wallet = parseWalletAddress(encodeBase58(pubBytes))
+    if (wallet === undefined) {
+      throw new Error("Generated invalid synthetic Ed25519 public key")
+    }
+    return {
+      wallet,
+      signMessage(message: string): string {
+        return sign(null, Buffer.from(message, "utf8"), privateKey).toString("base64")
+      },
+    }
+  } finally {
+    derKey.fill(0)
+    seed.fill(0)
   }
 }
 
+async function assertPrivateDirAsync(dirPath: string): Promise<void> {
+  await mkdir(dirPath, { recursive: true, mode: 0o700 })
+  const stat = await lstat(dirPath)
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error("State directory must be a non-symlink directory")
+  }
+  await chmod(dirPath, 0o700)
+}
+
+function assertPrivateDirSync(dirPath: string): void {
+  if (!existsSync(dirPath)) {
+    mkdirSync(dirPath, { recursive: true, mode: 0o700 })
+  }
+  const stat = lstatSync(dirPath)
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error("State directory must be a non-symlink directory")
+  }
+  chmodSync(dirPath, 0o700)
+}
+
+async function readPrivateKeyFileAsync(keyPath: string): Promise<string> {
+  const stat = await lstat(keyPath)
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error("Local session key path must be a regular non-symlink file")
+  }
+  await chmod(keyPath, 0o600)
+  const existing = (await readFile(keyPath, "utf8")).trim()
+  if (!isValidOpaqueSecret(existing)) {
+    throw new Error("Invalid local session key")
+  }
+  return existing
+}
+
+function readPrivateKeyFileSync(keyPath: string): string {
+  const stat = lstatSync(keyPath)
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error("Local session key path must be a regular non-symlink file")
+  }
+  chmodSync(keyPath, 0o600)
+  const existing = readFileSync(keyPath, "utf8").trim()
+  if (!isValidOpaqueSecret(existing)) {
+    throw new Error("Invalid local session key")
+  }
+  return existing
+}
+
+function errnoCode(error: unknown): string | undefined {
+  if (error !== null && typeof error === "object" && "code" in error) {
+    const code = (error as { readonly code?: unknown }).code
+    return typeof code === "string" ? code : undefined
+  }
+  return undefined
+}
+
 export async function localSessionKey(stateDir: string): Promise<string> {
-  await mkdir(stateDir, { recursive: true, mode: 0o700 })
+  await assertPrivateDirAsync(stateDir)
   const keyPath = join(stateDir, "browser-session-key")
   try {
-    const existing = (await readFile(keyPath, "utf8")).trim()
-    if (!isValidOpaqueSecret(existing)) {
-      throw new Error("Invalid local session key")
-    }
-    return existing
+    return await readPrivateKeyFileAsync(keyPath)
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code
-    if (code !== "ENOENT") throw error
+    if (errnoCode(error) !== "ENOENT") throw error
   }
   const key = generateOpaqueSecret()
   try {
@@ -166,34 +239,30 @@ export async function localSessionKey(stateDir: string): Promise<string> {
     await chmod(keyPath, 0o600)
     return key
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code
-    if (code === "EEXIST") {
-      const existing = (await readFile(keyPath, "utf8")).trim()
-      if (!isValidOpaqueSecret(existing)) {
-        throw new Error("Invalid local session key", { cause: error })
-      }
-      return existing
+    if (errnoCode(error) === "EEXIST") {
+      return await readPrivateKeyFileAsync(keyPath)
     }
     throw error
   }
 }
 
 export function localSessionKeySync(stateDir: string): string {
-  if (!existsSync(stateDir)) {
-    mkdirSync(stateDir, { recursive: true, mode: 0o700 })
-  }
+  assertPrivateDirSync(stateDir)
   const keyPath = join(stateDir, "browser-session-key")
   if (existsSync(keyPath)) {
-    const existing = readFileSync(keyPath, "utf8").trim()
-    if (!isValidOpaqueSecret(existing)) {
-      throw new Error("Invalid local session key")
-    }
-    return existing
+    return readPrivateKeyFileSync(keyPath)
   }
   const key = generateOpaqueSecret()
-  writeFileSync(keyPath, key, { flag: "wx", mode: 0o600 })
-  chmodSync(keyPath, 0o600)
-  return key
+  try {
+    writeFileSync(keyPath, key, { flag: "wx", mode: 0o600 })
+    chmodSync(keyPath, 0o600)
+    return key
+  } catch (error) {
+    if (errnoCode(error) === "EEXIST") {
+      return readPrivateKeyFileSync(keyPath)
+    }
+    throw error
+  }
 }
 
 export function createLocalHmacSessionSigner(
@@ -217,7 +286,7 @@ export function createLocalHmacSessionSigner(
         telegramId: meta.telegramId,
         jti: randomBytes(16).toString("base64url"),
         iat: Math.floor(iatMs / 1000),
-        exp: Math.floor((iatMs + ttlMs) / 1000),
+        exp: Math.ceil((iatMs + ttlMs) / 1000),
       }
       const payloadB64 = Buffer.from(JSON.stringify(claims), "utf8").toString("base64url")
       const signingInput = `${headerB64}.${payloadB64}`
@@ -252,7 +321,7 @@ export function createLocalHmacSessionSigner(
         ) {
           return null
         }
-        if (Math.floor(now() / 1000) >= obj.exp) return null
+        if (now() >= obj.exp * 1000) return null
         return {
           userId: obj.userId,
           organizationId: obj.organizationId,

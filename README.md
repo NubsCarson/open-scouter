@@ -88,11 +88,13 @@ Register the airgap-safe MCP server in Codex, Claude Code, Antigravity, Cursor, 
   "mcpServers": {
     "open-scouter": {
       "command": "pnpm",
-      "args": ["--dir", "<repo>", "cli", "mcp"]
+      "args": ["-s", "--dir", "<repo>", "cli", "mcp"]
     }
   }
 }
 ```
+
+> Use `-s` (`--silent`) so `pnpm` does not print script headers onto the JSON-RPC 2.0 `stdio` stream. If your system default `node` is older than Node 26, set `env.PATH` in your MCP client config so Node 26 precedes it (or invoke Node 26 directly with `<repo>/packages/cli/src/main.ts mcp`).
 
 ## Verification
 
@@ -106,4 +108,4 @@ pnpm -r test         # All unit, UI, story, and full-stack E2E tests
 pnpm check           # Full formal pipeline: model, always, sometimes, replay, types, proof, tests, traces, explore
 ```
 
-`pnpm check` verifies all automated stages (428/428 Dafny obligations across `spec/**` and `packages/solana/src/jupiter-pure.ts`, all 7 conformance drivers, and Bombadil UI exploration against `apps/web`) and stops at `review` whenever modified specs await explicit human sign-off (`pnpm accept`).
+`pnpm check` verifies all automated stages (428/428 Dafny obligations across `spec/**` and `packages/solana/src/jupiter-pure.ts`, all 7 conformance drivers, and Bombadil UI exploration against `apps/web`). Under VibeStack `v0.3.0`'s default `"signOff": false`, `pnpm check` automatically records reviewed rule updates in `spec/lock.json` once every stage passes; set `"signOff": true` in `vibestack.json` to require explicit `pnpm accept` gating.

@@ -21,6 +21,7 @@ import {
   type ApiErrorDto,
   type AuthHandle,
   type BridgeEventRequestDto,
+  type BridgePolicySummaryDto,
   type ChatChannel,
   type CustodyHandle,
   type CustodyPoliciesResponseDto,
@@ -29,6 +30,7 @@ import {
   type LogoutResponseDto,
   type MarketResearchHandle,
   type NlSwapPlanResponse,
+  type PendingApprovalsResponseDto,
   type SolanaChainHandle,
   type StewardPolicyCaps,
   type StewardPolicyRule,
@@ -43,7 +45,7 @@ import {
   type LiveSolanaRpcClient,
 } from "@open-scouter/solana";
 import { Cause, Effect, Exit } from "effect";
-import { randomRequestId, timingSafeStringEqual } from "./ledger-ops.ts";
+import { epochNowSeconds, randomRequestId, timingSafeStringEqual } from "./ledger-ops.ts";
 import { renderOpenScouterSkillMarkdown } from "./skill.ts";
 import type { LedgerDatabase } from "./store.ts";
 
@@ -190,7 +192,9 @@ function sendJson(
   status: number,
   body: unknown,
   nextCursor?: string | null,
+  closeConnection = false,
 ): void {
+  if (res.writableEnded || res.destroyed) return;
   const data = Buffer.from(JSON.stringify(body), "utf8");
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json");
@@ -203,6 +207,9 @@ function sendJson(
     "Content-Security-Policy",
     "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
   );
+  if (closeConnection) {
+    res.setHeader("Connection", "close");
+  }
   if (nextCursor) {
     res.setHeader("X-Next-Cursor", nextCursor);
   }
@@ -210,6 +217,7 @@ function sendJson(
 }
 
 function sendMarkdown(res: http.ServerResponse, markdown: string): void {
+  if (res.writableEnded || res.destroyed) return;
   const data = Buffer.from(markdown, "utf8");
   res.statusCode = 200;
   res.setHeader("Content-Type", "text/markdown; charset=utf-8");
@@ -218,34 +226,47 @@ function sendMarkdown(res: http.ServerResponse, markdown: string): void {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
   res.end(data);
 }
 
-function sendError(res: http.ServerResponse, status: number, code: string, message: string): void {
+function sendError(
+  res: http.ServerResponse,
+  status: number,
+  code: string,
+  message: string,
+  closeConnection = false,
+): void {
   const dto: ApiErrorDto = {
     code,
     message,
     request_id: randomRequestId(),
   };
-  sendJson(res, status, dto);
+  sendJson(res, status, dto, undefined, closeConnection);
 }
 
-const STATIC_MIME_TYPES: Readonly<Record<string, string>> = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "application/javascript; charset=utf-8",
-  ".mjs": "application/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".json": "application/json; charset=utf-8",
-  ".png": "image/png",
-  ".ico": "image/x-icon",
-  ".woff2": "font/woff2",
-  ".txt": "text/plain; charset=utf-8",
-};
+const STATIC_MIME_TYPES = new Map<string, string>([
+  [".html", "text/html; charset=utf-8"],
+  [".js", "application/javascript; charset=utf-8"],
+  [".mjs", "application/javascript; charset=utf-8"],
+  [".css", "text/css; charset=utf-8"],
+  [".svg", "image/svg+xml"],
+  [".json", "application/json; charset=utf-8"],
+  [".png", "image/png"],
+  [".ico", "image/x-icon"],
+  [".woff2", "font/woff2"],
+  [".txt", "text/plain; charset=utf-8"],
+]);
 
 function serveStaticAsset(staticDir: string, pathname: string, res: http.ServerResponse): boolean {
   const resolvedRoot = path.resolve(staticDir);
   if (!fs.existsSync(resolvedRoot) || !fs.statSync(resolvedRoot).isDirectory()) {
+    return false;
+  }
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(resolvedRoot);
+  } catch {
     return false;
   }
   const relativePath =
@@ -262,12 +283,24 @@ function serveStaticAsset(staticDir: string, pathname: string, res: http.ServerR
   if (resolvedFile !== resolvedRoot && !resolvedFile.startsWith(`${resolvedRoot}${path.sep}`)) {
     return false;
   }
-  if (!fs.existsSync(resolvedFile) || !fs.statSync(resolvedFile).isFile()) {
+  let realFile: string;
+  try {
+    realFile = fs.realpathSync(resolvedFile);
+  } catch {
     return false;
   }
-  const ext = path.extname(resolvedFile).toLowerCase();
-  const contentType = STATIC_MIME_TYPES[ext] ?? "application/octet-stream";
-  const data = fs.readFileSync(resolvedFile);
+  if (realFile !== realRoot && !realFile.startsWith(`${realRoot}${path.sep}`)) {
+    return false;
+  }
+  if (!fs.statSync(realFile).isFile()) {
+    return false;
+  }
+  if (res.writableEnded || res.destroyed) {
+    return true;
+  }
+  const ext = path.extname(realFile).toLowerCase();
+  const contentType = STATIC_MIME_TYPES.get(ext) ?? "application/octet-stream";
+  const data = fs.readFileSync(realFile);
   res.statusCode = 200;
   res.setHeader("Content-Type", contentType);
   res.setHeader("Content-Length", String(data.length));
@@ -302,16 +335,21 @@ function readBodyBytes(req: http.IncomingMessage, allowEmpty: boolean): Promise<
     }
     const chunks: Buffer[] = [];
     let total = 0;
+    let settled = false;
     req.on("data", (chunk: Buffer) => {
+      if (settled) return;
       total += chunk.length;
       if (total > MAX_BODY_BYTES) {
+        settled = true;
+        req.pause();
         reject(new HttpRejection(422, "ineligible_transaction", "Invalid request size"));
-        req.destroy();
         return;
       }
       chunks.push(chunk);
     });
     req.on("end", () => {
+      if (settled) return;
+      settled = true;
       const combined = Buffer.concat(chunks);
       if (!allowEmpty && (combined.length < 1 || combined.length > MAX_BODY_BYTES)) {
         reject(new HttpRejection(422, "ineligible_transaction", "Invalid request size"));
@@ -320,6 +358,8 @@ function readBodyBytes(req: http.IncomingMessage, allowEmpty: boolean): Promise<
       resolve(combined);
     });
     req.on("error", () => {
+      if (settled) return;
+      settled = true;
       reject(new HttpRejection(400, "invalid_request", "Unable to read request body"));
     });
   });
@@ -826,6 +866,48 @@ async function handleResearchAndNlRoutes(ctx: RouteContext): Promise<boolean> {
     return true;
   }
 
+  if (method === "GET" && pathname === "/v1/policy") {
+    const ownerWallet = await resolveOwnerOrPairedBridgeWallet(
+      ctx,
+      parsedUrl.searchParams.get("channel"),
+      parsedUrl.searchParams.get("conversation"),
+    );
+    const summary = await runPort(custody.getSummary(ownerWallet));
+    const caps = await runPort(custody.getPolicy(ownerWallet));
+    const dto: BridgePolicySummaryDto = {
+      owner: ownerWallet,
+      signer: summary?.signer ?? null,
+      custody: "steward",
+      policy_version: POLICY_VERSION,
+      caps,
+    };
+    sendJson(res, 200, dto);
+    return true;
+  }
+
+  if (
+    method === "GET" &&
+    pathname === "/v1/actions" &&
+    parsedUrl.searchParams.get("state") === "pending_approval"
+  ) {
+    for (const key of parsedUrl.searchParams.keys()) {
+      if (key !== "state" && key !== "channel" && key !== "conversation") {
+        throw new HttpRejection(400, "invalid_request", "Unexpected pending approvals query parameter");
+      }
+    }
+    const ownerWallet = await resolveOwnerOrPairedBridgeWallet(
+      ctx,
+      parsedUrl.searchParams.get("channel"),
+      parsedUrl.searchParams.get("conversation"),
+    );
+    const pending = ctx.db
+      ? ctx.db.listPendingApprovalPlans(ownerWallet, epochNowSeconds(), 50)
+      : [];
+    const dto: PendingApprovalsResponseDto = { pending };
+    sendJson(res, 200, dto);
+    return true;
+  }
+
   if (method === "POST" && pathname === "/v1/swap-plans/nl") {
     const ownerWallet = await resolveOwnerOrPairedBridgeWallet(
       ctx,
@@ -880,7 +962,14 @@ async function handleResearchAndNlRoutes(ctx: RouteContext): Promise<boolean> {
         const message = error instanceof Error ? error.message : "Live quote request failed";
         throw new HttpRejection(422, "ineligible_transaction", message);
       }
-      const response: NlSwapPlanResponse = { parse, mode: "live-quote", liveQuote };
+      const alignedParse = {
+        status: "ready" as const,
+        intent: {
+          ...parse.intent,
+          venue: liveQuote.venue,
+        },
+      };
+      const response: NlSwapPlanResponse = { parse: alignedParse, mode: "live-quote", liveQuote };
       sendJson(res, 200, response);
       return true;
     }
@@ -977,7 +1066,12 @@ export async function createLoopbackHttpServer(
         if (method !== "GET" && method !== "POST" && method !== "PUT") {
           throw new HttpRejection(405, "invalid_request", "Method not allowed");
         }
-        const parsedUrl = new URL(req.url ?? "/", boundOrigin);
+        let parsedUrl: URL;
+        try {
+          parsedUrl = new URL(req.url ?? "/", boundOrigin);
+        } catch {
+          throw new HttpRejection(400, "invalid_request", "Malformed request URL");
+        }
         const pathname = parsedUrl.pathname;
         let payload: Record<string, unknown> = {};
         if (method === "POST" || method === "PUT") {
@@ -1017,8 +1111,9 @@ export async function createLoopbackHttpServer(
           ports: resolvedPorts,
         });
       } catch (error) {
+        const shouldClose = req.readable && !req.complete;
         if (error instanceof HttpRejection) {
-          sendError(res, error.status, error.code, error.message);
+          sendError(res, error.status, error.code, error.message, shouldClose);
           return;
         }
         sendError(
@@ -1026,10 +1121,14 @@ export async function createLoopbackHttpServer(
           503,
           "unavailable",
           "Local operation unresolved. Check the existing action before retrying.",
+          shouldClose,
         );
       }
     })();
   });
+  server.requestTimeout = 30_000;
+  server.headersTimeout = 10_000;
+  server.keepAliveTimeout = 5_000;
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);

@@ -75,15 +75,16 @@ const OFFLINE_TOKENS: readonly OfflineTokenEntry[] = [
   },
 ];
 
-const OFFLINE_PROTOCOLS: Readonly<
-  Record<string, { readonly name: string; readonly tvlUsd: number; readonly change1dPct: number; readonly chains: readonly string[] }>
-> = {
-  jupiter: { name: "Jupiter", tvlUsd: 1_840_000_000, change1dPct: 3.15, chains: ["Solana"] },
-  orca: { name: "Orca Whirlpools", tvlUsd: 495_000_000, change1dPct: 1.92, chains: ["Solana", "Eclipse"] },
-  jito: { name: "Jito Liquid Staking", tvlUsd: 2_620_000_000, change1dPct: 2.04, chains: ["Solana"] },
-  raydium: { name: "Raydium", tvlUsd: 1_510_000_000, change1dPct: -0.68, chains: ["Solana"] },
-  kamino: { name: "Kamino Finance", tvlUsd: 2_190_000_000, change1dPct: 1.44, chains: ["Solana"] },
-};
+const OFFLINE_PROTOCOLS = new Map<
+  string,
+  { readonly name: string; readonly tvlUsd: number; readonly change1dPct: number; readonly chains: readonly string[] }
+>([
+  ["jupiter", { name: "Jupiter", tvlUsd: 1_840_000_000, change1dPct: 3.15, chains: ["Solana"] }],
+  ["orca", { name: "Orca Whirlpools", tvlUsd: 495_000_000, change1dPct: 1.92, chains: ["Solana", "Eclipse"] }],
+  ["jito", { name: "Jito Liquid Staking", tvlUsd: 2_620_000_000, change1dPct: 2.04, chains: ["Solana"] }],
+  ["raydium", { name: "Raydium", tvlUsd: 1_510_000_000, change1dPct: -0.68, chains: ["Solana"] }],
+  ["kamino", { name: "Kamino Finance", tvlUsd: 2_190_000_000, change1dPct: 1.44, chains: ["Solana"] }],
+]);
 
 export interface CliMarketHandleOptions {
   readonly offline?: boolean;
@@ -120,7 +121,7 @@ function offlineTokenLookup(query: string, nowIso: () => string): MarketTokenSna
 
 function offlineProtocolLookup(slug: string, nowIso: () => string): ProtocolTvlSnapshot | null {
   const clean = slug.trim().toLowerCase();
-  const matched = OFFLINE_PROTOCOLS[clean];
+  const matched = OFFLINE_PROTOCOLS.get(clean);
   if (!matched) return null;
   return {
     slug: clean,
@@ -268,21 +269,16 @@ export async function runMarketQuery(
       birdeyeApiKey: deps.birdeyeApiKey,
       solanaRpcUrl: deps.solanaRpcUrl,
     });
-  let token: MarketTokenSnapshot | undefined;
-  let protocol: ProtocolTvlSnapshot | undefined;
-  let portfolio: PortfolioSnapshot | undefined;
-  if (options.token) {
-    token = await Effect.runPromise(handle.getTokenSnapshot(options.token));
+  if (options.portfolio && !isWalletAddress(options.portfolio)) {
+    throw new Error(`Invalid Solana wallet address for --portfolio: "${options.portfolio}"`);
   }
-  if (options.protocol) {
-    protocol = await Effect.runPromise(handle.getProtocolTvl(options.protocol));
-  }
-  if (options.portfolio) {
-    if (!isWalletAddress(options.portfolio)) {
-      throw new Error(`Invalid Solana wallet address for --portfolio: "${options.portfolio}"`);
-    }
-    portfolio = await Effect.runPromise(handle.getPortfolioSnapshot(options.portfolio, options.mode));
-  }
+  const [token, protocol, portfolio] = await Promise.all([
+    options.token ? Effect.runPromise(handle.getTokenSnapshot(options.token)) : Promise.resolve(undefined),
+    options.protocol ? Effect.runPromise(handle.getProtocolTvl(options.protocol)) : Promise.resolve(undefined),
+    options.portfolio && isWalletAddress(options.portfolio)
+      ? Effect.runPromise(handle.getPortfolioSnapshot(options.portfolio, options.mode))
+      : Promise.resolve(undefined),
+  ]);
   return {
     ...(token ? { token } : {}),
     ...(protocol ? { protocol } : {}),

@@ -4,16 +4,26 @@ import { DatabaseSync } from "node:sqlite";
 import {
   parseActionId,
   parsePlanId,
+  parseWalletAddress,
   type ActionId,
   type ActionStateName,
   type BridgeEventResponseDto,
   type ChatChannel,
+  type PendingApprovalSummaryDto,
   type PlanId,
   type SwapActionDto,
   type SwapActionReceiptDto,
   type SwapPlanReviewDto,
   type WalletAddress,
 } from "@open-scouter/core";
+
+const VALID_ACTION_STATES = new Set<ActionStateName>([
+  "signed",
+  "unknown",
+  "finalized",
+  "failed",
+  "expired_unlanded",
+]);
 
 export interface StoredPlanRow {
   readonly id: PlanId;
@@ -75,9 +85,18 @@ export function inSqliteTransaction<T>(db: DatabaseSync, fn: () => T): T {
     try {
       db.exec("ROLLBACK");
     } catch {
-      return error as never;
+      throw error;
     }
     throw error;
+  }
+}
+
+function tightenSqliteFileModes(dbPath: string): void {
+  for (const suffix of ["", "-wal", "-shm"]) {
+    const candidate = `${dbPath}${suffix}`;
+    if (fs.existsSync(candidate)) {
+      fs.chmodSync(candidate, 0o600);
+    }
   }
 }
 
@@ -138,6 +157,7 @@ export class LedgerDatabase {
     this.db.exec(`
       PRAGMA journal_mode=WAL;
       PRAGMA synchronous=FULL;
+      PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS plans(
         id TEXT PRIMARY KEY,
         wallet TEXT NOT NULL,
@@ -223,6 +243,8 @@ export class LedgerDatabase {
         key TEXT PRIMARY KEY,
         state TEXT NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS idx_actions_wallet ON actions(wallet);
+      CREATE INDEX IF NOT EXISTS idx_policy_audit_owner_created ON policy_audit_events(owner, created_at DESC);
     `);
 
     if (!tableHasColumn(this.db, "actions", "attempts")) {
@@ -237,6 +259,7 @@ export class LedgerDatabase {
         });
       }
     }
+    tightenSqliteFileModes(this.dbPath);
   }
 
   close(): void {
@@ -265,12 +288,13 @@ export class LedgerDatabase {
       | undefined;
     if (!row) return null;
     const id = parsePlanId(row.id);
-    if (!id) {
-      throw new Error(`Invalid persisted plan id: ${row.id}`);
+    const parsedWallet = parseWalletAddress(row.wallet);
+    if (!id || !parsedWallet) {
+      throw new Error(`Invalid persisted plan row: ${row.id}`);
     }
     return {
       id,
-      wallet: row.wallet as WalletAddress,
+      wallet: parsedWallet,
       request_key: row.request_key,
       expires_at: Number(row.expires_at),
       message: new Uint8Array(row.message),
@@ -355,7 +379,7 @@ export class LedgerDatabase {
       const res = this.db
         .prepare(
           `UPDATE actions SET state = 'unknown', updated_at = ?, attempts = attempts + 1
-           WHERE id = ? AND attempts < ?`,
+           WHERE id = ? AND state IN ('signed', 'unknown') AND attempts < ?`,
         )
         .run(now, actionId, maxAttempts);
       return Number(res.changes) > 0;
@@ -391,6 +415,77 @@ export class LedgerDatabase {
         .prepare("UPDATE actions SET state = ?, receipt = ?, updated_at = ? WHERE id = ?")
         .run(state, receipt, now, actionId);
     });
+  }
+
+  listActionsWithPlan(
+    wallet: WalletAddress,
+    cursor: ActionId | undefined,
+    limit: number,
+  ): readonly StoredActionWithPlanRow[] {
+    let beforeRowId: number | null = null;
+    if (cursor !== undefined) {
+      const found = this.db
+        .prepare("SELECT rowid FROM actions WHERE wallet = ? AND id = ?")
+        .get(wallet, cursor) as { rowid: number } | undefined;
+      if (!found) {
+        throw new Error("History cursor not found");
+      }
+      beforeRowId = Number(found.rowid);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT actions.id, actions.plan_id, actions.wallet, actions.request_key, actions.signature,
+                actions.signed, actions.state, actions.updated_at, actions.receipt, actions.attempts,
+                plans.review
+         FROM actions
+         JOIN plans ON plans.id = actions.plan_id
+         WHERE actions.wallet = ? AND (? IS NULL OR actions.rowid < ?)
+         ORDER BY actions.rowid DESC LIMIT ?`,
+      )
+      .all(wallet, beforeRowId, beforeRowId, limit) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      ...toStoredActionRow(row),
+      review: String(row.review),
+    }));
+  }
+
+  listPendingApprovalPlans(
+    wallet: WalletAddress,
+    nowSeconds: number,
+    limit = 50,
+  ): readonly PendingApprovalSummaryDto[] {
+    const rows = this.db
+      .prepare(
+        `SELECT p.id, p.review
+         FROM plans p
+         LEFT JOIN actions a ON a.plan_id = p.id
+         WHERE p.wallet = ? AND a.id IS NULL AND p.expires_at > ?
+         ORDER BY p.rowid DESC LIMIT ?`,
+      )
+      .all(wallet, nowSeconds, limit) as Array<{ id: string; review: string }>;
+    const pending: PendingApprovalSummaryDto[] = [];
+    for (const row of rows) {
+      const planId = parsePlanId(row.id);
+      if (!planId) continue;
+      let review: SwapPlanReviewDto;
+      try {
+        review = JSON.parse(row.review) as SwapPlanReviewDto;
+      } catch {
+        continue;
+      }
+      pending.push({
+        plan_id: planId,
+        status: "pending_approval",
+        expires_at: review.expires_at,
+        venue: review.venue,
+        input_asset: review.input_asset,
+        output_asset: review.output_asset,
+        input_amount: review.input_amount,
+        minimum_output: review.minimum_output,
+        slippage_bps: review.slippage_bps,
+      });
+    }
+    return pending;
   }
 
   listActionIds(wallet: WalletAddress, cursor: ActionId | undefined, limit: number): readonly ActionId[] {
@@ -481,19 +576,28 @@ export class LedgerDatabase {
 function toStoredActionRow(row: Record<string, unknown>): StoredActionRow {
   const idRaw = String(row.id);
   const planRaw = String(row.plan_id);
+  const walletRaw = String(row.wallet);
+  const stateRaw = String(row.state);
   const id = parseActionId(idRaw);
   const planId = parsePlanId(planRaw);
-  if (!id || !planId) {
-    throw new Error("Invalid persisted action or plan identifier");
+  const wallet = parseWalletAddress(walletRaw);
+  if (!id || !planId || !wallet) {
+    throw new Error("Invalid persisted action, plan, or wallet identifier");
+  }
+  if (!VALID_ACTION_STATES.has(stateRaw as ActionStateName)) {
+    throw new Error(`Invalid persisted action state: ${stateRaw}`);
+  }
+  if (!(row.signed instanceof Uint8Array)) {
+    throw new Error("Invalid persisted signed transaction bytes");
   }
   return {
     id,
     plan_id: planId,
-    wallet: String(row.wallet) as WalletAddress,
+    wallet,
     request_key: String(row.request_key),
     signature: String(row.signature),
-    signed: new Uint8Array(row.signed as Uint8Array),
-    state: String(row.state) as ActionStateName,
+    signed: new Uint8Array(row.signed),
+    state: stateRaw as ActionStateName,
     updated_at: Number(row.updated_at),
     receipt: typeof row.receipt === "string" ? row.receipt : null,
     attempts: Number(row.attempts ?? 0),

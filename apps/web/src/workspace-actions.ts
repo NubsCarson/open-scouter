@@ -11,7 +11,7 @@ import {
   type SwapActionDto,
   type SwapPlanReviewDto,
 } from "@open-scouter/core";
-import type { Event, WorkspaceState } from "../gen/web.effect.vibe";
+import { enabled, type Event, type WorkspaceState } from "../gen/web.effect.vibe";
 import { ApiClientError, type OpenScouterApiClient } from "./api.ts";
 import {
   createBrowserOwnerIdentity,
@@ -88,6 +88,11 @@ function toSafeCapNumber(raw: string): number | null {
   return big <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(big) : Number.MAX_SAFE_INTEGER;
 }
 
+function isReviewExpired(expiresAt: string): boolean {
+  const parsed = Date.parse(expiresAt);
+  return Number.isFinite(parsed) && parsed <= Date.now();
+}
+
 async function computePolicyAuditHash(caps: StewardPolicyCaps): Promise<MessageDigest> {
   const bytes = new TextEncoder().encode(JSON.stringify(caps));
   const buffer = new ArrayBuffer(bytes.byteLength);
@@ -124,7 +129,9 @@ export async function performAuthenticateOwner(deps: ActionDeps): Promise<void> 
   const state = await deps.observeSpecState();
   if (state.ownerAuthenticated) return;
   const current = deps.getDetails();
-  const identity = await createBrowserOwnerIdentity(current.fixture.browser_identity_namespace);
+  const identity = await createBrowserOwnerIdentity(current.fixture.browser_identity_namespace, {
+    allowLocalFallback: current.connectionMode !== "live",
+  });
   if (current.connectionMode === "live") {
     const challenge = await deps.apiClient.createChallenge({ wallet: identity.wallet });
     const signature = await identity.signChallengeMessage(challenge.message);
@@ -233,6 +240,10 @@ export async function ingestSwapReview(deps: ActionDeps, review: SwapPlanReviewD
   if (outcome === "refused") {
     throw new Error("Connect and provision your Steward wallet before loading a swap review.");
   }
+  const expired = isReviewExpired(review.expires_at);
+  if (expired) {
+    await deps.sendEvent({ type: "expireLoadedReview" });
+  }
   deps.vault.submissionKey = review.plan_id;
   deps.emitDetails((prev) => ({
     ...prev,
@@ -243,9 +254,11 @@ export async function ingestSwapReview(deps: ActionDeps, review: SwapPlanReviewD
       computedSha256: verification.computedSha256,
     },
     lastSubmissionKey: deps.vault.submissionKey,
-    notice: verification.matches
-      ? { kind: "ok", message: "SHA-256 digest verified. Ready for Steward approval." }
-      : { kind: "destructive", message: "Review message digest mismatch. Steward approval is blocked." },
+    notice: expired
+      ? { kind: "warn", message: "Swap review expired. Request a fresh quote from your agent." }
+      : verification.matches
+        ? { kind: "ok", message: "SHA-256 digest verified. Ready for Steward approval." }
+        : { kind: "destructive", message: "Review message digest mismatch. Steward approval is blocked." },
   }));
 }
 
@@ -454,6 +467,17 @@ export function createCustodyActions(deps: ActionDeps) {
       if (!Number.isSafeInteger(input.maxSlippageBps) || input.maxSlippageBps < 0 || input.maxSlippageBps >= 10000) {
         throw new Error("Max slippage must be between 0 and 9999 bps.");
       }
+      const policyEvent: Event = {
+        type: "saveStewardPolicy",
+        perOrder: perOrderNum,
+        daily: dailyNum,
+        slippage: input.maxSlippageBps,
+        frozen: input.frozen,
+      };
+      const currentSpec = await deps.observeSpecState();
+      if (!enabled(currentSpec, policyEvent)) {
+        throw new Error("Open guardrails with a provisioned Steward wallet before saving limits.");
+      }
       const current = deps.getDetails();
       const nextCaps: StewardPolicyCaps = {
         ...current.policy.caps,
@@ -465,16 +489,6 @@ export function createCustodyActions(deps: ActionDeps) {
         requireBrowserApproval: true,
         frozen: input.frozen,
       };
-      const outcome = await deps.sendEvent({
-        type: "saveStewardPolicy",
-        perOrder: perOrderNum,
-        daily: dailyNum,
-        slippage: input.maxSlippageBps,
-        frozen: input.frozen,
-      });
-      if (outcome === "refused") {
-        throw new Error("Open guardrails with a provisioned Steward wallet before saving limits.");
-      }
       const nextRules: readonly StewardPolicyRule[] = [
         {
           id: asPolicyId("rule-spending-limit"),
@@ -501,6 +515,10 @@ export function createCustodyActions(deps: ActionDeps) {
       if (current.connectionMode === "live" && deps.vault.ownerBearerToken) {
         const updatedPolicy = await deps.apiClient.updateCustodyPolicy(deps.vault.ownerBearerToken, { caps: nextCaps });
         const updatedRules = await deps.apiClient.updateCustodyPolicies(deps.vault.ownerBearerToken, { rules: nextRules });
+        const outcome = await deps.sendEvent(policyEvent);
+        if (outcome === "refused") {
+          throw new Error("Open guardrails with a provisioned Steward wallet before saving limits.");
+        }
         deps.emitDetails((prev) => ({
           ...prev,
           stewardWallet: prev.stewardWallet ? { ...prev.stewardWallet, status: input.frozen ? "frozen" : "provisioned" } : null,
@@ -512,6 +530,10 @@ export function createCustodyActions(deps: ActionDeps) {
           },
         }));
         return;
+      }
+      const outcome = await deps.sendEvent(policyEvent);
+      if (outcome === "refused") {
+        throw new Error("Open guardrails with a provisioned Steward wallet before saving limits.");
       }
       const specState = await deps.observeSpecState();
       const nextVersion = `${POLICY_VERSION}#v${specState.policyVersion}`;
@@ -599,8 +621,15 @@ export function createSwapActions(deps: ActionDeps) {
       const review = current.activeReview;
       if (!review) throw new Error("Load a swap review before approving.");
       if (review.custody !== "steward") throw new Error("Only Steward custody approvals are supported.");
+      if (current.policy.caps.frozen) {
+        throw new Error("Steward vault is frozen. Unfreeze the vault in Steward Guardrails first.");
+      }
+      if (isReviewExpired(review.expires_at)) {
+        await deps.sendEvent({ type: "expireLoadedReview" });
+        throw new Error("Swap review expired. Request a fresh quote from your agent.");
+      }
       const verification = await verifyBase64MessageDigest(review.message_bytes, review.message_sha256);
-      if (!verification.matches) {
+      if (!verification.matches || !verification.computedSha256) {
         deps.emitDetails((prev) => ({
           ...prev,
           digestVerification: { status: "mismatch", computedSha256: verification.computedSha256 },

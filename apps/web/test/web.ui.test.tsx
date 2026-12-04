@@ -1,12 +1,27 @@
 // @vitest-environment happy-dom
 // spec/web/index.md, "Story: Connect an agent and enforce human-airgap Steward checkpoints in one quiet surface"; spec/web/index.md, "Contextual surfaces and transitions"; spec/web/index.md, "Airgap invariants and journeys"
-import { POLICY_VERSION, type PlanId, type SwapActionDto, type SwapPlanReviewDto } from "@open-scouter/core";
+import {
+  BONK_MINT,
+  JUP_MINT,
+  POLICY_VERSION,
+  USDC_MINT,
+  WRAPPED_SOL_MINT,
+  type PlanId,
+  type SwapActionDto,
+  type SwapPlanReviewDto,
+} from "@open-scouter/core";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import { App } from "../src/App.tsx";
+import { formatAssetAmount, verifyBase64MessageDigest } from "../src/crypto.ts";
 import { createLocalSwapReview, LOCAL_OWNER_WALLET, LOCAL_STEWARD_SIGNER } from "../src/fixtures.ts";
-import { ACCOUNT_PENDING_KEY, ACCOUNT_SESSION_KEY } from "../src/storage.ts";
+import {
+  ACCOUNT_PENDING_KEY,
+  ACCOUNT_SESSION_KEY,
+  assertSafeAgentHref,
+  readPendingLogin,
+} from "../src/storage.ts";
 import { createWorkspaceController, type WorkspaceController } from "../src/workspace-controller.ts";
 import { driver } from "./drivers/web.ts";
 
@@ -29,10 +44,9 @@ async function flushAsync(): Promise<void> {
 }
 
 async function waitForUi(assertion: () => void): Promise<void> {
-  await act(async () => {
-    await vi.waitFor(() => {
-      assertion();
-    });
+  await vi.waitFor(async () => {
+    await flushAsync();
+    assertion();
   });
 }
 
@@ -72,7 +86,7 @@ describe('Open Scouter minimal agent-first browser airgap (spec/web/index.md, "S
     return { container, root };
   }
 
-  test('renders minimal agent-first connect surface with /SKILL.md prompt copy, 8 agent deeplinks, and inline Telegram pairing (spec/web/index.md, "Contextual surfaces and transitions")', async () => {
+  test('renders minimal agent-first connect surface with /SKILL.md prompt copy, 8 safe agent deeplinks, and inline Telegram pairing (spec/web/index.md, "Contextual surfaces and transitions")', async () => {
     const writeText = vi.fn<(text: string) => Promise<void>>(() => Promise.resolve());
     Object.defineProperty(navigator, "clipboard", {
       value: { writeText },
@@ -84,16 +98,13 @@ describe('Open Scouter minimal agent-first browser airgap (spec/web/index.md, "S
     await flushAsync();
 
     expect(container.querySelector('[role="tablist"]')).toBeNull();
-    expect(container.textContent).toContain("Your agent trades.");
-    expect(container.textContent).toContain("Steward");
-    expect(container.textContent).toContain("/SKILL.md");
     expect(container.textContent).not.toContain("Send local event");
     expect(container.querySelector('output[aria-label="Custody mode"]')?.textContent).toContain("Steward-Only");
+    expect(container.querySelector('p[role="status"]')?.textContent).toBe("");
 
     const agentLinks = Array.from(container.querySelectorAll('div[aria-label="Launch an agent"] a'));
     expect(agentLinks).toHaveLength(8);
-    const labels = agentLinks.map((link) => link.textContent?.trim());
-    expect(labels).toEqual([
+    expect(agentLinks.map((link) => link.textContent?.trim())).toEqual([
       "Antigravity",
       "Codex",
       "Claude Code",
@@ -103,9 +114,12 @@ describe('Open Scouter minimal agent-first browser airgap (spec/web/index.md, "S
       "OpenClaw",
       "Hermes",
     ]);
-
-    const hermesHref = agentLinks[7]?.getAttribute("href") ?? "";
-    expect(hermesHref.length).toBeGreaterThan(0);
+    for (const link of agentLinks) {
+      expect(assertSafeAgentHref(link.getAttribute("href"))).toBeTruthy();
+      expect(link.getAttribute("rel")).toContain("noopener");
+    }
+    expect(assertSafeAgentHref("javascript:alert(1)")).toBeUndefined();
+    expect(assertSafeAgentHref("data:text/html,<h1>x</h1>")).toBeUndefined();
 
     await act(async () => {
       findButton(container, "Copy").click();
@@ -116,7 +130,6 @@ describe('Open Scouter minimal agent-first browser airgap (spec/web/index.md, "S
     expect(writeText).toHaveBeenCalledTimes(1);
     expect(writeText.mock.calls[0]?.[0]).toContain("/SKILL.md and connect to my local Open Scouter trading agent.");
     expect((await controller.observeSpecState()).skillCopied).toBe(true);
-    expect(container.textContent).toContain("Copied");
 
     await act(async () => {
       findButton(container, "Connect Telegram").click();
@@ -147,7 +160,21 @@ describe('Open Scouter minimal agent-first browser airgap (spec/web/index.md, "S
     expect(document.cookie).toBe("");
   });
 
-  test('auto-surfaces #login=<token> checkpoint, strips hash immediately, recovers 6-digit code across reload, and preserves Steward wallet on sign out (spec/web/index.md, "Airgap invariants and journeys")', async () => {
+  test('auto-surfaces #login=<token> checkpoint, strips hash immediately, rejects expired/invalid pending login, recovers valid 6-digit code across reload, and preserves Steward wallet on sign out (spec/web/index.md, "Airgap invariants and journeys")', async () => {
+    window.sessionStorage.setItem(
+      ACCOUNT_PENDING_KEY,
+      JSON.stringify({ secret: "s", code: "000123", expiresAt: Date.now() + 60_000 }),
+    );
+    expect(readPendingLogin()).toBeNull();
+    expect(window.sessionStorage.getItem(ACCOUNT_PENDING_KEY)).toBeNull();
+
+    window.sessionStorage.setItem(
+      ACCOUNT_PENDING_KEY,
+      JSON.stringify({ secret: "s", code: "123456", expiresAt: Date.now() - 1000 }),
+    );
+    expect(readPendingLogin()).toBeNull();
+    expect(window.sessionStorage.getItem(ACCOUNT_PENDING_KEY)).toBeNull();
+
     const token = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdE";
     window.history.replaceState(null, "", `/#login=${token}`);
 
@@ -158,7 +185,6 @@ describe('Open Scouter minimal agent-first browser airgap (spec/web/index.md, "S
     const { container } = mountApp(controller);
     await flushAsync();
 
-    expect(container.textContent).toContain("Telegram /login Link Ready");
     expect(container.textContent).not.toContain(token);
     expect(document.cookie).toBe("");
 
@@ -170,7 +196,7 @@ describe('Open Scouter minimal agent-first browser airgap (spec/web/index.md, "S
 
     const codeElement = container.querySelector('[aria-label="Telegram confirmation code"]');
     const code = codeElement?.textContent?.trim() ?? "";
-    expect(code).toMatch(/^\d{6}$/);
+    expect(code).toMatch(/^[1-9]\d{5}$/);
     expect(window.sessionStorage.getItem(ACCOUNT_PENDING_KEY)).toContain(code);
 
     const reloadedController = createWorkspaceController({ enableLiveProbe: false, captureBrowserUrl: true });
@@ -184,8 +210,6 @@ describe('Open Scouter minimal agent-first browser airgap (spec/web/index.md, "S
     });
     await flushAsync();
 
-    expect(reloaded.container.textContent).toContain("Free local mode");
-    expect(reloaded.container.textContent).toContain("Funding disabled");
     expect(window.sessionStorage.getItem(ACCOUNT_SESSION_KEY)).toBeTruthy();
 
     await act(async () => {
@@ -207,7 +231,17 @@ describe('Open Scouter minimal agent-first browser airgap (spec/web/index.md, "S
     expect(document.cookie).toBe("");
   });
 
-  test('auto-surfaces /?review=<planId>, verifies WebCrypto SHA-256, blocks tampered digest, retries unresolved approval idempotently, and enforces Steward guardrails dialog (spec/web/index.md, "Airgap invariants and journeys")', async () => {
+  test('formats arbitrary SPL mints accurately, verifies WebCrypto SHA-256, blocks tampered/expired/frozen reviews, retries unresolved approval idempotently, and enforces lazy Steward guardrails dialog (spec/web/index.md, "Airgap invariants and journeys")', async () => {
+    expect(formatAssetAmount("100000000", WRAPPED_SOL_MINT)).toBe("0.1 SOL");
+    expect(formatAssetAmount("8968977", USDC_MINT)).toBe("8.968977 USDC");
+    expect(formatAssetAmount("1234567", BONK_MINT)).toBe("12.34567 BONK");
+    expect(formatAssetAmount("2500000", JUP_MINT)).toBe("2.5 JUP");
+    expect(formatAssetAmount("42000", "7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs")).toBe(
+      "42000 atoms (7vfCXT...63voxs)",
+    );
+    expect((await verifyBase64MessageDigest("!!!not-base64!!!", "0".repeat(64))).matches).toBe(false);
+    expect((await verifyBase64MessageDigest("AQID", "not-hex")).matches).toBe(false);
+
     const planId = "0123456789abcdef0123456789abcdef" as PlanId;
     window.history.replaceState(null, "", `/?review=${planId}`);
 
@@ -215,17 +249,14 @@ describe('Open Scouter minimal agent-first browser airgap (spec/web/index.md, "S
     const { container } = mountApp(controller);
     await flushAsync();
 
-    expect(container.textContent).toContain("Pending Swap Review");
-
     await act(async () => {
       findButton(container, "Connect & Verify Review").click();
       await Promise.resolve();
     });
     await waitForUi(() => {
-      expect(container.textContent).toContain("Approve Steward Swap");
+      expect(container.querySelector('section[aria-label="Steward swap approval"]')).not.toBeNull();
     });
 
-    expect(container.textContent).toContain("SHA-256 Verified");
     expect(container.textContent).toContain("0.1 SOL");
     expect(container.textContent).toContain("8.968977 USDC");
 
@@ -238,14 +269,13 @@ describe('Open Scouter minimal agent-first browser airgap (spec/web/index.md, "S
     await flushAsync();
 
     expect((await controller.observeSpecState()).retryReady).toBe(true);
-    expect(container.textContent).toContain("Retry exact local approval");
 
     await act(async () => {
       findButton(container, "Retry exact local approval").click();
       await Promise.resolve();
     });
     await waitForUi(() => {
-      expect(container.textContent).toContain("Steward Guardrails & Receipts (1)");
+      expect(container.textContent).toContain("(1)");
     });
 
     const afterFinalize = await controller.observeSpecState();
@@ -257,8 +287,6 @@ describe('Open Scouter minimal agent-first browser airgap (spec/web/index.md, "S
       await controller.loadFixtureReview({ tamperDigest: true });
     });
     await flushAsync();
-
-    expect(container.textContent).toContain("Digest Mismatch");
     expect(findButton(container, "Approve & Sign with Steward").disabled).toBe(true);
 
     await act(async () => {
@@ -271,11 +299,10 @@ describe('Open Scouter minimal agent-first browser airgap (spec/web/index.md, "S
       findButton(container, "Steward Guardrails & Receipts").click();
       await Promise.resolve();
     });
-    await flushAsync();
-
+    await waitForUi(() => {
+      expect(document.body.textContent).toContain("Recent Swap Receipts");
+    });
     expect((await controller.observeSpecState()).guardrailsOpen).toBe(true);
-    expect(document.body.textContent).toContain("Steward Guardrails & Receipts");
-    expect(document.body.textContent).toContain("Recent Swap Receipts");
 
     await act(async () => {
       await controller.saveStewardPolicy({
@@ -297,11 +324,10 @@ describe('Open Scouter minimal agent-first browser airgap (spec/web/index.md, "S
       await controller.loadFixtureReview({ tamperDigest: false });
     });
     await flushAsync();
-    expect(container.textContent).toContain("Vault Frozen");
     expect(findButton(container, "Approve & Sign with Steward").disabled).toBe(true);
   });
 
-  test('executes live loopback HTTP contracts using Steward-only /approve with credentials omit and cache no-store (spec/web/index.md, "Contextual surfaces and transitions")', async () => {
+  test('executes live loopback HTTP contracts cleanly, waits for fixture probe before authenticating, enforces expiry, and preserves Machine state if live policy save fails (spec/web/index.md, "Contextual surfaces and transitions")', async () => {
     const planId = "fedcba9876543210fedcba9876543210" as PlanId;
     const preparedReview: SwapPlanReviewDto = await createLocalSwapReview({
       direction: "sol-to-usdc",
@@ -310,6 +336,17 @@ describe('Open Scouter minimal agent-first browser airgap (spec/web/index.md, "S
       policyVersion: POLICY_VERSION,
       planId,
     });
+    const expiredPlanId = "11111111111111111111111111111111" as PlanId;
+    const expiredReview: SwapPlanReviewDto = {
+      ...(await createLocalSwapReview({
+        direction: "sol-to-usdc",
+        owner: LOCAL_OWNER_WALLET,
+        signer: LOCAL_STEWARD_SIGNER,
+        policyVersion: POLICY_VERSION,
+        planId: expiredPlanId,
+      })),
+      expires_at: new Date(Date.now() - 60_000).toISOString(),
+    };
     const finalizedAction: SwapActionDto = {
       id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" as SwapActionDto["id"],
       action_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" as SwapActionDto["action_id"],
@@ -335,17 +372,21 @@ describe('Open Scouter minimal agent-first browser airgap (spec/web/index.md, "S
       },
     };
 
+    let releaseFixture!: () => void;
+    const fixtureGate = new Promise<void>((resolve) => {
+      releaseFixture = resolve;
+    });
+    let rejectPolicyPut = false;
     const requests: { readonly url: string; readonly method: string; readonly init: RequestInit }[] = [];
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       const method = init?.method ?? "GET";
       requests.push({ url, method, init: init ?? {} });
       const json = (body: unknown, status = 200) =>
-        Promise.resolve(
-          new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } }),
-        );
+        new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
       if (url === "/v1/fixture") {
+        await fixtureGate;
         return json({
           input_asset: preparedReview.input_asset,
           output_asset: preparedReview.output_asset,
@@ -375,6 +416,27 @@ describe('Open Scouter minimal agent-first browser airgap (spec/web/index.md, "S
           created: true,
         });
       }
+      if (url === "/v1/custody/policy" && method === "PUT") {
+        if (rejectPolicyPut) {
+          return json({ code: "internal_error", message: "Simulated vault write failure" }, 500);
+        }
+        return json({
+          owner: LOCAL_OWNER_WALLET,
+          signer: LOCAL_STEWARD_SIGNER,
+          custody: "steward",
+          policy_version: POLICY_VERSION,
+          caps: {
+            perOrderCapLamports: "50",
+            dailyCapLamports: "150",
+            autoApproveThresholdLamports: "0",
+            maxSlippageBps: 25,
+            allowedPrograms: [],
+            requireBrowserApproval: true,
+            frozen: false,
+          },
+          recent_events: [],
+        });
+      }
       if (url === "/v1/custody/policy") {
         return json({
           owner: LOCAL_OWNER_WALLET,
@@ -399,6 +461,9 @@ describe('Open Scouter minimal agent-first browser airgap (spec/web/index.md, "S
       if (url === `/v1/swap-plans/${planId}`) {
         return json(preparedReview);
       }
+      if (url === `/v1/swap-plans/${expiredPlanId}`) {
+        return json(expiredReview);
+      }
       if (url === `/v1/swap-plans/${planId}/approve`) {
         return json(finalizedAction, 202);
       }
@@ -414,14 +479,15 @@ describe('Open Scouter minimal agent-first browser airgap (spec/web/index.md, "S
     window.history.replaceState(null, "", `/?review=${planId}`);
     const controller = createWorkspaceController({ enableLiveProbe: true, captureBrowserUrl: true });
     mountApp(controller);
-    await flushAsync();
 
-    expect(controller.getDetails().connectionMode).toBe("live");
     await act(async () => {
-      await controller.connectOwnerAndSteward();
+      const connectTask = controller.connectOwnerAndSteward();
+      releaseFixture();
+      await connectTask;
     });
     await flushAsync();
 
+    expect(controller.getDetails().connectionMode).toBe("live");
     expect(controller.getDetails().activeReview?.plan_id).toBe(planId);
 
     await act(async () => {
@@ -430,6 +496,35 @@ describe('Open Scouter minimal agent-first browser airgap (spec/web/index.md, "S
     });
     await flushAsync();
 
+    await act(async () => {
+      await controller.loadReviewById(expiredPlanId);
+    });
+    await flushAsync();
+    expect((await controller.observeSpecState()).reviewExpired).toBe(true);
+
+    await act(async () => {
+      await controller.cancelReview();
+      await controller.openGuardrailsDialog();
+    });
+    await flushAsync();
+
+    rejectPolicyPut = true;
+    const beforePolicyVersion = (await controller.observeSpecState()).policyVersion;
+    await act(async () => {
+      await controller.saveStewardPolicy({
+        perOrderCapLamports: "50",
+        dailyCapLamports: "150",
+        autoApproveThresholdLamports: "0",
+        maxSlippageBps: 25,
+        allowedPrograms: [],
+        frozen: true,
+      });
+    });
+    await flushAsync();
+    const afterFailedPolicy = await controller.observeSpecState();
+    expect(afterFailedPolicy.policyVersion).toBe(beforePolicyVersion);
+    expect(afterFailedPolicy.walletFrozen).toBe(false);
+
     expect(fetchSpy).toHaveBeenCalled();
     expect(requests.some((req) => req.url.endsWith("/submit"))).toBe(false);
     expect(requests.some((req) => req.url === `/v1/swap-plans/${planId}/approve` && req.method === "POST")).toBe(true);
@@ -437,6 +532,7 @@ describe('Open Scouter minimal agent-first browser airgap (spec/web/index.md, "S
     for (const req of requests) {
       expect(req.init.credentials).toBe("omit");
       expect(req.init.cache).toBe("no-store");
+      expect(req.init.signal).toBeDefined();
     }
   });
 

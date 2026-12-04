@@ -1,6 +1,5 @@
 import type {
   AccountInfoDto,
-  ActionHistoryResponseDto,
   AgentWalletResponseDto,
   ApiErrorDto,
   ChallengeRequestDto,
@@ -24,6 +23,8 @@ import type {
   SwapPlanReviewDto,
 } from "@open-scouter/core";
 
+const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+
 export class ApiClientError extends Error {
   readonly status: number;
   readonly code: string;
@@ -40,6 +41,18 @@ export interface ApiRequestOptions {
   readonly method?: "GET" | "POST" | "PUT";
   readonly body?: unknown;
   readonly bearerToken?: string | null;
+  readonly timeoutMs?: number;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function buildTimeoutSignal(timeoutMs: number): AbortSignal | undefined {
+  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+    return AbortSignal.timeout(timeoutMs);
+  }
+  return undefined;
 }
 
 async function requestJson<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
@@ -52,13 +65,16 @@ async function requestJson<T>(path: string, options: ApiRequestOptions = {}): Pr
   if (options.bearerToken) {
     headers.Authorization = `Bearer ${options.bearerToken}`;
   }
+  const signal = buildTimeoutSignal(options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
   const response = await fetch(path, {
     method: options.method ?? (options.body === undefined ? "GET" : "POST"),
     headers,
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
     credentials: "omit",
     cache: "no-store",
+    signal,
   });
+  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
   let payload: unknown;
   try {
     payload = (await response.json()) as unknown;
@@ -66,16 +82,24 @@ async function requestJson<T>(path: string, options: ApiRequestOptions = {}): Pr
     payload = null;
   }
   if (!response.ok) {
-    const errObj = payload as (Partial<ApiErrorDto> & { readonly error?: string }) | null;
-    const message = errObj?.message ?? errObj?.error ?? `Request failed (${response.status})`;
-    const code = errObj?.code ?? `http_${response.status}`;
+    const errObj = isRecord(payload) ? (payload as Partial<ApiErrorDto> & { readonly error?: unknown }) : null;
+    const message =
+      typeof errObj?.message === "string"
+        ? errObj.message
+        : typeof errObj?.error === "string"
+          ? errObj.error
+          : `Request failed (${response.status})`;
+    const code = typeof errObj?.code === "string" ? errObj.code : `http_${response.status}`;
     throw new ApiClientError(response.status, code, message);
+  }
+  if (!contentType.includes("application/json") || (typeof payload !== "object" || payload === null)) {
+    throw new ApiClientError(response.status, "invalid_response", "Expected a JSON response from the local server.");
   }
   return payload as T;
 }
 
 export interface OpenScouterApiClient {
-  readonly getFixture: () => Promise<FixtureConfigDto>;
+  readonly getFixture: (timeoutMs?: number) => Promise<FixtureConfigDto>;
   readonly createChallenge: (body: ChallengeRequestDto) => Promise<ChallengeResponseDto>;
   readonly createSession: (body: SessionCreateRequestDto) => Promise<SessionCreateResponseDto>;
   readonly provisionAgentWallet: (token: string) => Promise<AgentWalletResponseDto>;
@@ -96,7 +120,7 @@ export interface OpenScouterApiClient {
 export function createApiClient(basePath = ""): OpenScouterApiClient {
   const url = (suffix: string) => `${basePath}${suffix}`;
   return {
-    getFixture: () => requestJson<FixtureConfigDto>(url("/v1/fixture")),
+    getFixture: (timeoutMs) => requestJson<FixtureConfigDto>(url("/v1/fixture"), { timeoutMs }),
     createChallenge: (body) => requestJson<ChallengeResponseDto>(url("/v1/challenges"), { method: "POST", body }),
     createSession: (body) => requestJson<SessionCreateResponseDto>(url("/v1/sessions"), { method: "POST", body }),
     provisionAgentWallet: (token) =>
@@ -120,11 +144,17 @@ export function createApiClient(basePath = ""): OpenScouterApiClient {
         bearerToken: token,
       }),
     listActions: async (token) => {
-      const result = await requestJson<ActionHistoryResponseDto | readonly SwapActionDto[]>(url("/v1/actions"), {
+      const result = await requestJson<unknown>(url("/v1/actions"), {
         method: "GET",
         bearerToken: token,
       });
-      return Array.isArray(result) ? result : (result as ActionHistoryResponseDto).actions;
+      if (Array.isArray(result)) {
+        return result as readonly SwapActionDto[];
+      }
+      if (isRecord(result) && Array.isArray(result.actions)) {
+        return result.actions as readonly SwapActionDto[];
+      }
+      throw new ApiClientError(200, "invalid_response", "Expected an actions list from the local server.");
     },
     getAccount: (accountToken) =>
       requestJson<AccountInfoDto>(url("/api/account"), { method: "GET", bearerToken: accountToken }),

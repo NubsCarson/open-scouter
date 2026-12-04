@@ -1,12 +1,10 @@
 export * as CustodySpec from "../gen/custody.effect.vibe"
-export { DEFAULT_STEWARD_POLICY_CAPS, OPEN_SCOUTER_VERSION } from "@open-scouter/core"
-
 export {
+  DEFAULT_STEWARD_POLICY_CAPS,
+  OPEN_SCOUTER_VERSION,
   decodeBase58,
   encodeBase58,
-  pubkeyBase58ToHex,
-  pubkeyHexToBase58,
-} from "./base58.ts"
+} from "@open-scouter/core"
 
 export { decodeKdfSalt } from "./kdf-salt.ts"
 
@@ -19,9 +17,12 @@ export {
 } from "./keystore.ts"
 
 export {
+  extractStaticV0ProgramIds,
   isGovernedSolanaSigningGrant,
   mintGovernedSolanaSigningGrant,
   normalizedSolanaMessageDigest,
+  pubkeyBase58ToHex,
+  pubkeyHexToBase58,
   sha256BytesHex,
   verifyGrantMatchesMessage,
   verifySolanaV0SoleSignerMessage,
@@ -40,13 +41,18 @@ export {
   type SignerSignResult,
   type SignerVerifyResult,
   type SignerWorkerInput,
+  type SignerWorkerOptions,
   type StoredPolicyState,
 } from "./signer-runner.ts"
 
 export {
   assertOwnerActor,
   evaluateStewardPolicyEngine,
+  isStewardPolicyType,
+  parseStewardPolicyCaps,
+  parseStewardPolicyRules,
   validateStewardPolicyCaps,
+  validateStewardPolicyRules,
   type PolicyEvaluationContext,
 } from "./policy-engine.ts"
 

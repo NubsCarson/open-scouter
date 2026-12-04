@@ -99,7 +99,14 @@ function loadOrCreateSessionSigningKey(stateDir: string, explicitKey?: string): 
     return explicitKey;
   }
   const keyPath = path.join(stateDir, "auth", "browser-session-key");
-  if (fs.existsSync(keyPath) && fs.statSync(keyPath).isFile()) {
+  if (fs.existsSync(keyPath)) {
+    const stat = fs.lstatSync(keyPath);
+    if (!stat.isFile()) {
+      throw new Error(`Session signing key path must be a regular non-symlink file: ${keyPath}`);
+    }
+    if ((stat.mode & 0o077) !== 0) {
+      throw new Error(`Session signing key must have private permissions (0600): ${keyPath}`);
+    }
     const existing = fs.readFileSync(keyPath, "utf8").trim();
     if (existing.length >= 32) {
       return existing;
@@ -107,7 +114,7 @@ function loadOrCreateSessionSigningKey(stateDir: string, explicitKey?: string): 
   }
   ensurePrivateDir(path.dirname(keyPath));
   const generated = crypto.randomBytes(32).toString("base64url");
-  fs.writeFileSync(keyPath, `${generated}\n`, { mode: 0o600 });
+  fs.writeFileSync(keyPath, `${generated}\n`, { mode: 0o600, flag: "w" });
   fs.chmodSync(keyPath, 0o600);
   return generated;
 }
@@ -142,10 +149,15 @@ export async function startComposedStack(
       : null;
 
   const db = new LedgerDatabase(ledgerDir);
+  const authDir = path.join(resolvedState, "auth");
+  ensurePrivateDir(authDir);
+  let authStore: AuthStore | null = null;
   let chain: LocalChain | null = null;
   let httpServer: LoopbackHttpServerHandle | null = null;
 
   try {
+    authStore = new AuthStore({ dbPath: path.join(authDir, "browser-auth.sqlite") });
+    const activeAuthStore = authStore;
     chain = await LocalChain.create(direction, {
       fixturesDir,
       journalPath: path.join(ledgerDir, "chain.sqlite3"),
@@ -168,19 +180,16 @@ export async function startComposedStack(
       }),
     );
 
-    const authStore = new AuthStore({ db: db.db });
     const ledger = makeLedgerHandle(chainHandle, custody, {
       db,
       journal,
       nowSeconds,
     });
-    const liveRpc = options.solanaRpcUrl
-      ? new LiveSolanaRpcClient({
-          rpcUrl: options.solanaRpcUrl,
-          fetchImpl: options.fetchImpl,
-          allowMainnetSend: options.allowMainnetSend ?? false,
-        })
-      : undefined;
+    const liveRpc = new LiveSolanaRpcClient({
+      rpcUrl: options.solanaRpcUrl,
+      fetchImpl: options.fetchImpl,
+      allowMainnetSend: options.allowMainnetSend ?? false,
+    });
     const market = makeMarketResearchHandle({
       localChain: activeChain,
       fetchImpl: options.fetchImpl,
@@ -206,7 +215,7 @@ export async function startComposedStack(
       portsFactory: async (boundOrigin) => {
         const createdAuth = await Effect.runPromise(
           createAuthHandle({
-            store: authStore,
+            store: activeAuthStore,
             origin: boundOrigin,
             signingKey,
             browserIdentityNamespace,
@@ -249,9 +258,19 @@ export async function startComposedStack(
     const close = async (): Promise<void> => {
       if (closed) return;
       closed = true;
-      await activeServer.close();
-      activeChain.close();
-      db.close();
+      try {
+        await activeServer.close();
+      } finally {
+        try {
+          activeChain.close();
+        } finally {
+          try {
+            activeAuthStore.close();
+          } finally {
+            db.close();
+          }
+        }
+      }
     };
 
     return {
@@ -278,8 +297,15 @@ export async function startComposedStack(
     if (httpServer) {
       await httpServer.close().catch(() => undefined);
     }
-    chain?.close();
-    db.close();
+    try {
+      chain?.close();
+    } finally {
+      try {
+        authStore?.close();
+      } finally {
+        db.close();
+      }
+    }
     throw error;
   }
 }
@@ -344,10 +370,12 @@ export const serveCommand = defineCommand({
       try {
         const fixtureRes = await fetch(`${stack.origin}/v1/fixture`, {
           headers: { Accept: "application/json" },
+          redirect: "error",
           signal: AbortSignal.timeout(3_000),
         });
         const fixtureJson = (await fixtureRes.json()) as { readonly custody?: string };
         const skillRes = await fetch(`${stack.origin}/SKILL.md`, {
+          redirect: "error",
           signal: AbortSignal.timeout(3_000),
         });
         const skillText = await skillRes.text();
@@ -358,6 +386,7 @@ export const serveCommand = defineCommand({
         let webIndexStatus: number | null = null;
         if (stack.staticDir) {
           const webRes = await fetch(`${stack.origin}/`, {
+            redirect: "error",
             signal: AbortSignal.timeout(3_000),
           });
           webIndexStatus = webRes.status;
@@ -389,7 +418,12 @@ export const serveCommand = defineCommand({
       }
     }
 
-    ctx.io.writeOut(`Open Scouter listening on ${stack.origin} (custody=steward, direction=${stack.direction})\n`);
+    const readyLine = `Open Scouter listening on ${stack.origin} (custody=steward, direction=${stack.direction})\n`;
+    if (ctx.json) {
+      ctx.io.writeErr(readyLine);
+    } else {
+      ctx.io.writeOut(readyLine);
+    }
     await new Promise<void>((resolve) => {
       const stop = () => {
         process.off("SIGINT", stop);

@@ -1,6 +1,7 @@
-import { mkdtempSync, rmSync, statSync } from "node:fs"
+import { mkdtempSync, rmSync, statSync, symlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { DatabaseSync } from "node:sqlite"
 import * as loginOracle from "../gen/auth__login.ts"
 import * as pairingOracle from "../gen/auth__pairing.ts"
 import { check as checkConformance, type Found } from "../gen/_conformance.ts"
@@ -18,6 +19,35 @@ export async function withTempStateDir<T>(fn: (dir: string) => Promise<T>): Prom
 
 export function fileModeOctal(filePath: string): number {
   return statSync(filePath).mode & 0o777
+}
+
+export function createSymlinkForTest(target: string, linkPath: string): void {
+  symlinkSync(target, linkPath)
+}
+
+export function dumpAuthSqliteTablesForTest(dbPath: string): readonly string[] {
+  const db = new DatabaseSync(dbPath, { open: true, readOnly: true })
+  try {
+    const queries = [
+      "SELECT * FROM login_links",
+      "SELECT * FROM browser_sessions",
+      "SELECT * FROM challenges",
+      "SELECT * FROM sessions",
+      "SELECT * FROM pairing_codes",
+      "SELECT * FROM chat_links",
+      "SELECT * FROM telegram_pairing_events",
+    ]
+    const out: string[] = []
+    for (const sql of queries) {
+      const rows = db.prepare(sql).all()
+      for (const row of rows) {
+        out.push(JSON.stringify(row))
+      }
+    }
+    return out
+  } finally {
+    db.close()
+  }
 }
 
 export async function portalFetch(

@@ -11,12 +11,36 @@ import {
 
 let tempDir: string | null = null;
 let database: LedgerDatabase | null = null;
+let cleanupRegistered = false;
 const sessions = new Map<string, DurableLedgerMachineSession>();
+
+function cleanupTempDatabase(): void {
+  if (database) {
+    try {
+      database.close();
+    } catch {
+      database = null;
+    }
+    database = null;
+  }
+  if (tempDir) {
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      tempDir = null;
+    }
+    tempDir = null;
+  }
+}
 
 function ensureDb(): LedgerDatabase {
   if (!database) {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "open-scouter-ledger-conformance-"));
     database = new LedgerDatabase(tempDir);
+    if (!cleanupRegistered) {
+      cleanupRegistered = true;
+      process.once("exit", cleanupTempDatabase);
+    }
   }
   return database;
 }

@@ -8,9 +8,9 @@ import {
 import * as SolanaSpec from "../gen/solana.effect.vibe"
 import {
   LocalChain,
-  decodeAddressLookupTable,
   decodeClockSysvar,
   resolveDefaultFixturesDir,
+  runJournalTx,
   verifyProgramProvenance,
   type JournalTransactionRecord,
   type LocalChainOptions,
@@ -18,6 +18,8 @@ import {
   type VerifiedProgramBinary,
 } from "./local-chain.ts"
 import {
+  bytesEqual,
+  decodeAddressLookupTable,
   decodeBase64Strict,
   decodeCanonicalMessage,
   decodeExactInput,
@@ -81,6 +83,7 @@ import {
   type CompiledGeneralV0Transaction,
   type DecodedGeneralBuildQuote,
   type DecodedSplTokenAccount,
+  type EncodeSplTokenAccountOptions,
   type GeneralGovernedSolanaSigningGrant,
   type GeneralJupiterBuildClient,
   type GeneralSolanaSimulationRpcClient,
@@ -95,13 +98,16 @@ import {
   type SimulationAccountInput,
   type SimulationAccountState,
   type SimulationTokenBalance,
+  type SplTokenAccountLifecycleState,
   type VerifyLiveGeneralJupiterSwapParams,
 } from "./jupiter-general.ts"
 import {
   DEFAULT_JUPITER_API_BASE,
   LiveJupiterClient,
+  assertSafeEndpointUrl,
   isMainnetSendEnabled,
   isStrictWhirlpoolPair,
+  sanitizeEndpointError,
   type FetchLike,
   type LiveBuildParams,
   type LiveGeneralBuildResult,
@@ -174,7 +180,9 @@ export {
   WHIRLPOOL_V1_VARIANT,
   WHIRLPOOL_V2_VARIANT,
   WIF_MINT,
+  assertSafeEndpointUrl,
   buildUnsignedV0TransactionWire,
+  bytesEqual,
   classifyDiscriminator,
   classifyGeneralJupiterRoute,
   classifyWhirlpoolVariant,
@@ -214,6 +222,8 @@ export {
   readU32Le,
   resolveDefaultFixturesDir,
   resolveTokenMint,
+  runJournalTx,
+  sanitizeEndpointError,
   sha256Hex,
   unpackSignedTransaction,
   unpackSignedTransactionBase64,
@@ -231,6 +241,7 @@ export {
   type DecodedGeneralBuildQuote,
   type DecodedSignedTransaction,
   type DecodedSplTokenAccount,
+  type EncodeSplTokenAccountOptions,
   type FetchLike,
   type FixtureAccountMeta,
   type FixtureBlockhashWithMetadata,
@@ -272,6 +283,7 @@ export {
   type SimulationAccountState,
   type SimulationTokenBalance,
   type SnapshotAccountEntry,
+  type SplTokenAccountLifecycleState,
   type VerifiedProgramBinary,
   type VerifyLiveGeneralJupiterSwapParams,
 }
@@ -350,16 +362,7 @@ export function makeSolanaChainHandle(chain: LocalChain): SolanaChainHandle {
 }
 
 export function solanaChainLive(direction: SwapDirectionName, options?: LocalChainOptions) {
-  return Layer.effect(
-    SolanaChainPort,
-    effect {
-      const chain = try tryPromise({
-        try: () => LocalChain.create(direction, options),
-        catch: (error) => mapSolanaError(error, "invalid_fixture"),
-      })
-      return makeSolanaChainHandle(chain)
-    },
-  )
+  return solanaChainScopedLive(direction, options)
 }
 
 export function solanaChainScopedLive(direction: SwapDirectionName, options?: LocalChainOptions) {

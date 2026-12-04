@@ -1,5 +1,6 @@
 // spec/custody/index.md, "Story: Isolate custody secrets and provision a Steward-only wallet"; spec/custody/index.md, "Story: Restrict provisioning, policy writes, freeze, and signing to the authenticated owner"
 import { assert, describe, it } from "@effect/vitest"
+import { Schema } from "effect"
 import {
   CustodyPort,
   DEFAULT_STEWARD_POLICY_CAPS,
@@ -880,11 +881,15 @@ describe('Steward fail-closed 3-way policy engine and owner-only authorization (
           assert.strictEqual("encryptedSeed" in initialView, false)
         })
 
+        const secretSeedA = Schema.decodeUnknownSync(CustodySpec.Schemas.SecretWalletSeed)("seed-a")
+        const secretPassword = Schema.decodeUnknownSync(CustodySpec.Schemas.SecretMasterPassword)(
+          "secret-passphrase-24-chars",
+        )
         const chatDenied = try tryPromise(
           async () =>
             await custodyDriver.dispatch(
               "vault-a",
-              { type: "provisionVault", seed: "seed-a", password: "secret-passphrase-24-chars" },
+              { type: "provisionVault", seed: secretSeedA, password: secretPassword },
               "ChatAgent",
             ),
         )
@@ -894,7 +899,7 @@ describe('Steward fail-closed 3-way policy engine and owner-only authorization (
           async () =>
             await custodyDriver.dispatch(
               "vault-a",
-              { type: "provisionVault", seed: "seed-a", password: "secret-passphrase-24-chars" },
+              { type: "provisionVault", seed: secretSeedA, password: secretPassword },
               "BrowserOwner",
             ),
         )

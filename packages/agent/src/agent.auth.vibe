@@ -1,0 +1,6 @@
+import { authenticated, type Sender } from "../gen/_machine.ts"
+import type * as AgentSpec from "../gen/agent.effect.vibe"
+
+export function authenticateAgentSender<const By extends AgentSpec.Actor>(by: By): Sender<By> {
+  return authenticated(by)
+}

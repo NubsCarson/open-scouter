@@ -15,11 +15,12 @@ import {
   type StewardPolicyCaps,
   type WalletAddress,
 } from "@open-scouter/core"
-import type {
-  CustodyEffect,
-  Event as CustodyEvent,
-  PublicCustodyView,
-  VaultStatus,
+import {
+  declassifyPubkey,
+  type CustodyEffect,
+  type Event as CustodyEvent,
+  type PublicCustodyView,
+  type VaultStatus,
 } from "../gen/custody.ts"
 import { KeyStore, defaultCustodyContext } from "./keystore.ts"
 import { evaluateStewardPolicyEngine } from "./policy-engine.ts"
@@ -107,14 +108,14 @@ export function applyRealCustodyConformanceEvent(
     if (!CoreSpec.canMutateStewardPolicy(by) || slot.store.getRecord(slot.owner) !== null) {
       return "refused"
     }
-    const effectivePassword =
-      event.password.length > 0 ? event.password : "conformance-empty-password-placeholder"
+    const effectivePassword = "conformance-vault-passphrase"
     const vault = new KeyStore(effectivePassword, CONFORMANCE_SALT, "signing-vault", {
       nodeEnvironment: "production",
       allowLegacyDecryptFallback: false,
     })
     try {
-      const seedHex = createHash("sha256").update(event.seed).digest("hex")
+      const publicSeed = declassifyPubkey(event.seed)
+      const seedHex = createHash("sha256").update(publicSeed).digest("hex")
       const encrypted = vault.encrypt(seedHex, defaultCustodyContext(slot.owner))
       const pubkeyHex = createHash("sha256").update(`signer:${slot.owner}`).digest("hex")
       slot.store.insertRecord(
@@ -122,7 +123,7 @@ export function applyRealCustodyConformanceEvent(
         { pubkey: pubkeyHex, salt: CONFORMANCE_SALT, encrypted },
         CONFORMANCE_INITIAL_CAPS,
       )
-      slot.pubkeyLabel = event.seed
+      slot.pubkeyLabel = publicSeed
       return "accepted"
     } finally {
       vault.destroy()

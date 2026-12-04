@@ -70,14 +70,15 @@ export async function applyRealPairingConformanceEvent(
 ): Promise<"accepted" | "refused"> {
   if (event.type === "issuePairingCode") {
     if (by !== "BrowserOwner") return "refused"
+    const syntheticCode = `conformance-code-${slot.nowSeconds}-${slot.admittedMessages}`
     slot.store.insertPairingCode({
-      digest: sha256Hex(event.code),
+      digest: sha256Hex(syntheticCode),
       wallet: slot.owner,
       channel: "telegram",
       expiresAtSeconds: slot.nowSeconds + 300,
       nowSeconds: slot.nowSeconds,
     })
-    slot.lastIssuedCode = event.code
+    slot.lastIssuedCode = syntheticCode
     return "accepted"
   }
   if (event.type === "consumePairingLink") {
@@ -342,7 +343,7 @@ export async function applyRealLoginConformanceEvent(
       event.tokenMatches && slot.activeLinkToken !== null
         ? slot.activeLinkToken
         : WRONG_OPAQUE_SECRET
-    const browserSecret = deriveOpaqueSecret(`bsec:${event.bSecret}:${++slot.beginSeq}`)
+    const browserSecret = deriveOpaqueSecret(`bsec:${++slot.beginSeq}`)
     try {
       await Effect.runPromise(slot.auth.beginBrowserLogin(linkToken, browserSecret))
       slot.activeBrowserSecret = browserSecret

@@ -1,6 +1,10 @@
 // spec/agent/index.md, "Story: Isolate agent secrets, enforce sender authorization, and require receipts for memory writes"; spec/agent/index.md, "Bounded turn lifecycle, sender authorization, receipt gating, and crash recovery"
 import type { BridgeEventResponseDto } from "@open-scouter/core"
+import { Schema } from "effect"
 import * as AgentSpec from "../gen/agent.effect.vibe"
+
+const decodeSecretPairingInput = Schema.decodeUnknownSync(AgentSpec.Schemas.SecretPairingInput)
+const EMPTY_PAIRING_INPUT = decodeSecretPairingInput("")
 import {
   formatNlSwapResponse,
   formatPortfolioSnapshot,
@@ -355,7 +359,7 @@ async function handleLinkCommand(
       role: "SenderOwnerDm",
       isPhoto: false,
       isPairingCmd: true,
-      rawPairing: pairingCode,
+      rawPairing: decodeSecretPairingInput(pairingCode),
       wantWrite: false,
       wantStream: false,
     },
@@ -408,7 +412,7 @@ async function handleResearchCommand(
         role: senderRole,
         isPhoto: false,
         isPairingCmd: false,
-        rawPairing: "",
+        rawPairing: EMPTY_PAIRING_INPUT,
         wantWrite: false,
         wantStream: false,
       },
@@ -483,7 +487,7 @@ async function handleResearchCommand(
         role: senderRole,
         isPhoto: false,
         isPairingCmd: false,
-        rawPairing: "",
+        rawPairing: EMPTY_PAIRING_INPUT,
         wantWrite: false,
         wantStream: false,
       },
@@ -553,7 +557,7 @@ async function handleQuoteOrStatusCommand(
         role: "SenderOwnerDm",
         isPhoto: false,
         isPairingCmd: false,
-        rawPairing: "",
+        rawPairing: EMPTY_PAIRING_INPUT,
         wantWrite: false,
         wantStream: false,
       },
@@ -662,7 +666,7 @@ async function handleQuoteOrStatusCommand(
         role: "SenderOwnerDm",
         isPhoto: false,
         isPairingCmd: false,
-        rawPairing: "",
+        rawPairing: EMPTY_PAIRING_INPUT,
         wantWrite: false,
         wantStream: false,
       },
@@ -756,7 +760,7 @@ async function handlePhotoTurn(
       role: isOwnerDm ? "SenderOwnerDm" : "SenderUser",
       isPhoto: true,
       isPairingCmd: false,
-      rawPairing: "",
+      rawPairing: EMPTY_PAIRING_INPUT,
       wantWrite: false,
       wantStream: false,
     },
@@ -812,7 +816,7 @@ async function handleTextTurn(
       role: senderRole,
       isPhoto: false,
       isPairingCmd: false,
-      rawPairing: "",
+      rawPairing: EMPTY_PAIRING_INPUT,
       wantWrite,
       wantStream: streamEligible,
     },

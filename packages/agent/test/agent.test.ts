@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Duration, Effect, Layer } from "effect"
+import { Duration, Effect, Layer, Schema } from "effect"
 import { describe, expect, it } from "vitest"
 import {
   AgentBridgeError,
@@ -50,6 +50,7 @@ import {
   type SentMessage,
   type TelegramTransportAdapter,
 } from "../src/index.vibe"
+import * as AgentSpec from "../gen/agent.effect.vibe"
 import { driver as agentConformanceDriver } from "./drivers/agent.ts"
 
 const TEST_BOT_TOKEN = "123456:abcdefghijklmnopqrstuvwxyz123456"
@@ -1142,7 +1143,7 @@ describe('Telegram Secret Isolation, PGlite Receipt-Backed Memory, Photo Fence, 
             role: "SenderOwnerDm",
             isPhoto: false,
             isPairingCmd: false,
-            rawPairing: "link-secret-1",
+            rawPairing: Schema.decodeUnknownSync(AgentSpec.Schemas.SecretPairingInput)("link-secret-1"),
             wantWrite: true,
             wantStream: false,
           },
@@ -1741,7 +1742,7 @@ describe('Phase 2 Market Research, Portfolio, & Natural-Language Swap Journeys (
             role: "SenderUser",
             isPhoto: true,
             isPairingCmd: false,
-            rawPairing: "",
+            rawPairing: Schema.decodeUnknownSync(AgentSpec.Schemas.SecretPairingInput)(""),
             wantWrite: false,
             wantStream: false,
           },

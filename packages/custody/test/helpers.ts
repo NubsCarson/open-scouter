@@ -190,6 +190,11 @@ export function overwriteWalletRecordInSqlite(
   }
 }
 
+function parsedCustodyEvent<E>(event: E | undefined): E {
+  if (event === undefined) throw new Error("expected valid custody spec event")
+  return event
+}
+
 export async function runCustodyConformanceCheck() {
   const found: Found<Parameters<typeof custodyOracle.step>[1]> = {
     spec: "custody",
@@ -206,8 +211,26 @@ export async function runCustodyConformanceCheck() {
       "resetDailySpend",
     ],
     events: [
-      { type: "provisionVault", seed: "seed-a", password: "secret-passphrase-24-chars", by: "BrowserOwner" },
-      { type: "provisionVault", seed: "seed-b", password: "secret-passphrase-24-chars", by: "ChatAgent" },
+      {
+        ...parsedCustodyEvent(
+          custodyOracle.parseEvent({
+            type: "provisionVault",
+            seed: "seed-a",
+            password: "secret-passphrase-24-chars",
+          }),
+        ),
+        by: "BrowserOwner",
+      },
+      {
+        ...parsedCustodyEvent(
+          custodyOracle.parseEvent({
+            type: "provisionVault",
+            seed: "seed-b",
+            password: "secret-passphrase-24-chars",
+          }),
+        ),
+        by: "ChatAgent",
+      },
       {
         type: "updatePolicy",
         perOrderCap: 50,
@@ -269,7 +292,16 @@ export async function runCustodyConformanceCheck() {
         story: "Story: Restrict provisioning, policy writes, freeze, and signing to the authenticated owner",
         rule: "sometimesStewardSigned",
         events: [
-          { type: "provisionVault", seed: "seed-a", password: "secret-passphrase-24-chars", by: "BrowserOwner" },
+          {
+            ...parsedCustodyEvent(
+              custodyOracle.parseEvent({
+                type: "provisionVault",
+                seed: "seed-a",
+                password: "secret-passphrase-24-chars",
+              }),
+            ),
+            by: "BrowserOwner",
+          },
           {
             type: "authorizeStewardSign",
             planDigest: "digest-1",

@@ -2,9 +2,11 @@ packages:
   - apps/*
   - packages/*
 
-allowBuilds:
-  esbuild: true
-  protobufjs: false
+onlyBuiltDependencies:
+  - esbuild
+
+ignoredBuiltDependencies:
+  - protobufjs
 
 catalog:
   '@antithesishq/bombadil': 0.7.10
@@ -67,3 +69,6 @@ overrides:
   tar: ^8.0.5
   glob: ^14.0.7
   minimatch: ^11.0.10
+  "@effect/platform-bun": 4.1.1
+  "@effect/sql-d1": 4.1.1
+  unenv: 2.0.0-rc.24

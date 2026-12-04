@@ -51,7 +51,7 @@
     "tailwindcss": "catalog:",
     "typescript": "catalog:",
     "vibelang": "catalog:",
-    "vibestack": "https://github.com/lalalune/vibestack/releases/download/v0.3.0/vibestack-0.3.0.tgz",
+    "vibestack": "https://github.com/lalalune/vibestack/releases/download/v0.3.4/vibestack-0.3.4.tgz",
     "vite": "catalog:",
     "vitest": "catalog:"
   }

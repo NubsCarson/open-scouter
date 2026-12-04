@@ -1,5 +1,6 @@
 // spec/agent/index.md, "Bounded turn lifecycle, sender authorization, receipt gating, and crash recovery"
 import * as AgentSpec from "../gen/agent.effect.vibe"
+import { authenticateAgentSender } from "./agent.auth.vibe"
 
 export interface AgentRuntimeSnapshot {
   readonly state: AgentSpec.AgentState
@@ -101,7 +102,7 @@ export function makeOpenScouterAgentRuntimeLayer(
       ): AgentRuntimeDispatchResult!! {
         const entry = try getOrCreate(key)
         return effect {
-          const stepped = try entry.machine.send(event, by)
+          const stepped = try entry.machine.send(event, authenticateAgentSender(by))
           entry.lastOutput = [...stepped.out]
           return {
             outcome: "accepted" as const,
@@ -127,7 +128,7 @@ export function makeOpenScouterAgentRuntimeLayer(
         const current = try entry.machine.get()
         return effect {
           const sender = try AgentSpec.decodeSender(rawBy)
-          const stepped = try entry.machine.receive(rawEvent, sender)
+          const stepped = try entry.machine.receive(rawEvent, authenticateAgentSender(sender))
           entry.lastOutput = [...stepped.out]
           return {
             outcome: "accepted" as const,

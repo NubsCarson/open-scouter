@@ -113,6 +113,11 @@ export async function rawPostFetch(
   return { status: response.status, headers: response.headers, text }
 }
 
+function parsedEvent<E>(event: E | undefined): E {
+  if (event === undefined) throw new Error("expected valid spec event")
+  return event
+}
+
 export async function runPairingConformanceCheck() {
   const found: Found<Parameters<typeof pairingOracle.step>[1]> = {
     spec: "auth__pairing",
@@ -126,8 +131,8 @@ export async function runPairingConformanceCheck() {
       "advancePairingTime",
     ],
     events: [
-      { type: "issuePairingCode", code: "code-a", by: "BrowserOwner" },
-      { type: "issuePairingCode", code: "code-b", by: "ChatAgent" },
+      { ...parsedEvent(pairingOracle.parseEvent({ type: "issuePairingCode", code: "code-a" })), by: "BrowserOwner" },
+      { ...parsedEvent(pairingOracle.parseEvent({ type: "issuePairingCode", code: "code-b" })), by: "ChatAgent" },
       {
         type: "consumePairingLink",
         botId: 1,
@@ -175,7 +180,7 @@ export async function runPairingConformanceCheck() {
         story: "Story: Pair one private Telegram chat per bot with replay protection",
         rule: "sometimesPairedAndAdmitted",
         events: [
-          { type: "issuePairingCode", code: "code-a", by: "BrowserOwner" },
+          { ...parsedEvent(pairingOracle.parseEvent({ type: "issuePairingCode", code: "code-a" })), by: "BrowserOwner" },
           {
             type: "consumePairingLink",
             botId: 1,
@@ -226,14 +231,14 @@ export async function runLoginConformanceCheck() {
       "advanceLoginTime",
     ],
     events: [
-      { type: "issueLoginLink", tgId: 101, eventId: 1, token: "link-1", by: "ChatAgent" },
-      { type: "issueLoginLink", tgId: 101, eventId: 2, token: "link-2", by: "ChatAgent" },
-      { type: "beginBrowserLogin", bSecret: "bsec-1", code: 123456, tokenMatches: true, by: "BrowserOwner" },
+      { ...parsedEvent(loginOracle.parseEvent({ type: "issueLoginLink", tgId: 101, eventId: 1, token: "link-1" })), by: "ChatAgent" },
+      { ...parsedEvent(loginOracle.parseEvent({ type: "issueLoginLink", tgId: 101, eventId: 2, token: "link-2" })), by: "ChatAgent" },
+      { ...parsedEvent(loginOracle.parseEvent({ type: "beginBrowserLogin", bSecret: "bsec-1", code: 123456, tokenMatches: true })), by: "BrowserOwner" },
       { type: "failApprovalDelivery", by: "ChainWorld" },
       { type: "confirmTelegramLogin", tgId: 101, allow: true, by: "ChatAgent" },
       { type: "confirmTelegramLogin", tgId: 101, allow: false, by: "ChatAgent" },
       { type: "confirmTelegramLogin", tgId: 202, allow: true, by: "ChatAgent" },
-      { type: "exchangeBrowserLogin", sToken: "sess-1", secretMatches: true, by: "BrowserOwner" },
+      { ...parsedEvent(loginOracle.parseEvent({ type: "exchangeBrowserLogin", sToken: "sess-1", secretMatches: true })), by: "BrowserOwner" },
       { type: "revokeBrowserSession", by: "BrowserOwner" },
       { type: "suspendAccount", by: "ChainWorld" },
       { type: "reactivateAccount", by: "ChainWorld" },
@@ -244,10 +249,10 @@ export async function runLoginConformanceCheck() {
         story: "Story: Confirm browser sign-in in Telegram and enforce permanent session revocation",
         rule: "sometimesSessionRevokedAfterSuspend",
         events: [
-          { type: "issueLoginLink", tgId: 101, eventId: 1, token: "link-1", by: "ChatAgent" },
-          { type: "beginBrowserLogin", bSecret: "bsec-1", code: 123456, tokenMatches: true, by: "BrowserOwner" },
+          { ...parsedEvent(loginOracle.parseEvent({ type: "issueLoginLink", tgId: 101, eventId: 1, token: "link-1" })), by: "ChatAgent" },
+          { ...parsedEvent(loginOracle.parseEvent({ type: "beginBrowserLogin", bSecret: "bsec-1", code: 123456, tokenMatches: true })), by: "BrowserOwner" },
           { type: "confirmTelegramLogin", tgId: 101, allow: true, by: "ChatAgent" },
-          { type: "exchangeBrowserLogin", sToken: "sess-1", secretMatches: true, by: "BrowserOwner" },
+          { ...parsedEvent(loginOracle.parseEvent({ type: "exchangeBrowserLogin", sToken: "sess-1", secretMatches: true })), by: "BrowserOwner" },
           { type: "suspendAccount", by: "ChainWorld" },
           { type: "revokeBrowserSession", by: "BrowserOwner" },
           { type: "reactivateAccount", by: "ChainWorld" },

@@ -1,8 +1,8 @@
 {
-  "version": "0.3.0",
+  "version": "0.3.4",
   "files": {
-    ".agents/claude-settings.json": "91f9e0db41d71faa1a4f62a1bcdca771de41714dcc2d4992e454fd7f97cd32e8",
-    ".agents/skills/alchemy/SKILL.md": "5f7d0cb5455d1e9208531f53df6b7884691e0e7ffc84cbf5686358885a47772a",
+    ".agents/claude-settings.json": "70a180337b55bdd24602a56c79d120f8a863507383ff49965b773c7769c9a858",
+    ".agents/skills/alchemy/SKILL.md": "e99eb7101d57a6363772b9577854d463154b89c816a3844195c74a411b1a0349",
     ".agents/skills/architect/references/design-red-flags.md": "d0e639e4cc588ec865f930d3a4111faad60987ae36925917e319d7ceca7c69ce",
     ".agents/skills/architect/references/rationale-template.md": "0cedfccdc7b47fc881febd5a8293eecbc542c20f8df825639904a8102d2eb5d3",
     ".agents/skills/architect/references/runner-prompt.md": "21dd5314aab778c5007228027a4591d97693fbec6ab86524037772b63f40948e",
@@ -10,8 +10,13 @@
     ".agents/skills/arena/SKILL.md": "2e418753dfc64239e4d6412e7b739196d268e22ef1a4ecfbb8c0498bd3c82636",
     ".agents/skills/benchmark-checklist/SKILL.md": "ba109e96c8f6c1c391baccf19e5d11e14370df7b3f2605e1572cd565a6c0fca0",
     ".agents/skills/bug-review/SKILL.md": "44c4d7d1b93b60a71683421ffdb4663ee96e93f990e14c7316e671b5b9c3f807",
-    ".agents/skills/design/SKILL.md": "1831bf95601cc11a2408d81c7df88e9ccf0e288d52f2b010262a1ff5f7209595",
+    ".agents/skills/design/SKILL.md": "4306d696ade812c0193c56241e88e15a163a25799b099b0e1a67b4a1b8f96e22",
     ".agents/skills/LICENSE.pstack": "bc957ca6bee02792566a1a028d105e02e247c6e77cf057061674273da77b200e",
+    ".agents/skills/make-a-prototype/SKILL.md": "58ad79d4ee43df7ae9afaf3e0e28630c1e66eca8b3f0d66db189093f528bacaf",
+    ".agents/skills/make-it-better/SKILL.md": "c4f87b0b40e2f8ff2bebe2d8ffb426af2bd3b83de48f7092f690c645530fa574",
+    ".agents/skills/make-it-complete/SKILL.md": "9e0b7a48c0d1dd7064c19cd49b382da17374d6619c9a6f7e9aae40f1a685ced7",
+    ".agents/skills/make-it-faster/SKILL.md": "a3ad8009e25df14bcf9d6458c0b2929a2252c6f09caf17e9606c3391a472d8ff",
+    ".agents/skills/make-it-secure/SKILL.md": "feb33c8fc7da1af23c95d79be8bab915ab36447522392a488d020559d4d48cc9",
     ".agents/skills/principle-attack-the-premise/SKILL.md": "6a932884daad4aa189e9b5d1665226bbc75621d4d2a398fd4003bebd382f4599",
     ".agents/skills/principle-boundary-discipline/SKILL.md": "62ac2862c2caa22dd14531f51c9c6bb445ceb198ca98a687e25b4d47c1f10a28",
     ".agents/skills/principle-build-the-lever/SKILL.md": "09996f1032ca3b673e5c5262f8c29b4525e7f2df5f9588de41e1f741ded6f765",
@@ -37,13 +42,14 @@
     ".agents/skills/principle-test-behavior-not-implementation/SKILL.md": "f7223698623b6a26fea49c751e466b38e6691b1f32ce841d3983e7ffbe2b74a6",
     ".agents/skills/principle-type-system-discipline/SKILL.md": "5cdaf79785e3c12b2592b9469ee8c272143eb86ab7a18d8382197cea5fd30106",
     ".agents/skills/prove/SKILL.md": "ec28c1ca55ce337bd28610afe065f592a8a29f7dc7d3ef71985c844b1d3def2b",
-    ".agents/skills/shell/SKILL.md": "5f64c2c5828bec678f295d0dd3977232894f2dff3ecd61e20a4a473040a812ee",
-    ".agents/skills/sync/SKILL.md": "22d74ceae44a04dd95d6e00230e0ae29533a2478b038b296e79a684e93145e28",
+    ".agents/skills/remote/SKILL.md": "485a6e28cc6527f71ad69c037678d4c1904d6d6e0f1728bbee04ea33ffd7bd40",
+    ".agents/skills/shell/SKILL.md": "a0608f198b3c512698ae184f330251acf56c1215e357689e40e13b0416ff2e5d",
+    ".agents/skills/sync/SKILL.md": "47017a5f851a5fee17ee7516de804a0486aa6fd83be0bc677c461350c7612aff",
     ".agents/skills/typescript-best-practices/references/patterns.md": "12e70c9419a8b3f5d6a1ab80e272c1f00a43ac0b3bbf72d68199033570e5de77",
     ".agents/skills/typescript-best-practices/references/typereferences.md": "d39312cbd35db363256f97f057f3fd4429f9e2e6e31bc7ccc98757d2f70cb447",
     ".agents/skills/typescript-best-practices/SKILL.md": "ec1dac086d3708e5940d45d250c30a37dd953b4e3cb2ca0692f5851d7a039e27",
     ".agents/skills/why/SKILL.md": "6b65b3180f1f1bd3b696d7933daf900747410c82931d220a3f57a98addb1c0fd",
-    ".agents/skills/worktrees/SKILL.md": "717c0c411551bf660c28c4a1f96167d47e7b9d6876b15443895e6a6853518ea3",
-    "SPEC.md": "af8498aff3a40d3841c2a17f24ef93fe7371d1864f2fc036137fb153d50d43df"
+    ".agents/skills/worktrees/SKILL.md": "f474d8e3c3637e0978c8978f97bf6e388474c1c8993e854a4daca59e1ea7ce28",
+    "SPEC.md": "00a47bd65a059bcb25230165ddaeb3585c2d9c152bd026f3639d0b66c6838373"
   }
 }

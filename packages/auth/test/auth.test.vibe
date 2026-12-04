@@ -1,5 +1,6 @@
 // spec/auth/pairing.md, "Story: Pair one private Telegram chat per bot with replay protection"; spec/auth/login.md, "Story: Confirm browser sign-in in Telegram and enforce permanent session revocation"
 import { assert, describe, it } from "@effect/vitest"
+import { Schema } from "effect"
 import { AuthPort, parseTelegramUserId, type AuthHandle } from "@open-scouter/core"
 import {
   ACCOUNT_SECURITY_HEADERS,
@@ -328,15 +329,16 @@ describe('Telegram /link pairing service (spec/auth/pairing.md, "Story: Pair one
           assert.strictEqual("activeCode" in initialView, false)
         })
 
+        const secretCodeA = Schema.decodeUnknownSync(PairingSpec.Schemas.SecretPairingCode)("code-a")
         const chatIssueRefused = try tryPromise(
           async () =>
-            await pairingDriver.dispatch("bot-a", { type: "issuePairingCode", code: "code-a" }, "ChatAgent"),
+            await pairingDriver.dispatch("bot-a", { type: "issuePairingCode", code: secretCodeA }, "ChatAgent"),
         )
         const ownerIssue = try tryPromise(
           async () =>
             await pairingDriver.dispatch(
               "bot-a",
-              { type: "issuePairingCode", code: "code-a" },
+              { type: "issuePairingCode", code: secretCodeA },
               "BrowserOwner",
             ),
         )
@@ -1002,7 +1004,12 @@ describe('Telegram /login browser admission, Ed25519 sessions, and loopback hard
           async () =>
             await loginDriver.dispatch(
               "acct-a",
-              { type: "issueLoginLink", tgId: 101, eventId: 1, token: "link-1" },
+              {
+                type: "issueLoginLink",
+                tgId: 101,
+                eventId: 1,
+                token: Schema.decodeUnknownSync(LoginSpec.Schemas.SecretLinkToken)("link-1"),
+              },
               "ChatAgent",
             ),
         )
@@ -1010,7 +1017,12 @@ describe('Telegram /login browser admission, Ed25519 sessions, and loopback hard
           async () =>
             await loginDriver.dispatch(
               "acct-a",
-              { type: "beginBrowserLogin", bSecret: "bsec-1", code: 123456, tokenMatches: true },
+              {
+                type: "beginBrowserLogin",
+                bSecret: Schema.decodeUnknownSync(LoginSpec.Schemas.SecretBrowserSecret)("bsec-1"),
+                code: 123456,
+                tokenMatches: true,
+              },
               "BrowserOwner",
             ),
         )
@@ -1026,7 +1038,11 @@ describe('Telegram /login browser admission, Ed25519 sessions, and loopback hard
           async () =>
             await loginDriver.dispatch(
               "acct-a",
-              { type: "exchangeBrowserLogin", sToken: "sess-1", secretMatches: true },
+              {
+                type: "exchangeBrowserLogin",
+                sToken: Schema.decodeUnknownSync(LoginSpec.Schemas.SecretSessionToken)("sess-1"),
+                secretMatches: true,
+              },
               "BrowserOwner",
             ),
         )

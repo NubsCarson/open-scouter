@@ -33,6 +33,7 @@ import {
   unpackSignedTransactionBase64,
 } from "@open-scouter/solana"
 import * as LedgerSpec from "../gen/ledger.effect.vibe"
+import { authenticateLedgerSender } from "./ledger.auth.vibe"
 import {
   bytesEqual,
   chatScopeKey,
@@ -641,7 +642,7 @@ export effect function makeSqliteLedgerMachineSession(
   const machine = try orDie(LedgerSpec.machineOver(load, keep))
   return {
     effect dispatch(event: LedgerSpec.Event, by: Parameters<typeof LedgerSpec.step>[2]) {
-      return match (try exit(machine.send(event, by))) {
+      return match (try exit(machine.send(event, authenticateLedgerSender(by)))) {
         when Exit.Success: "accepted";
         when Exit.Failure: "refused";
       }
@@ -650,7 +651,7 @@ export effect function makeSqliteLedgerMachineSession(
       return match (try exit(LedgerSpec.decodeSender(by))) {
         when Exit.Failure: "refused";
         when Exit.Success(let actor):
-          match (try exit(machine.receive(raw, actor))) {
+          match (try exit(machine.receive(raw, authenticateLedgerSender(actor)))) {
             when Exit.Success: "accepted";
             when Exit.Failure: "refused";
           };

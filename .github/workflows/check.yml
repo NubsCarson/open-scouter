@@ -27,4 +27,5 @@ jobs:
           restore-keys: vibestack-tools-${{ runner.os }}-${{ runner.arch }}-
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec vibestack doctor --install
+      - run: pnpm build
       - run: pnpm check --frozen

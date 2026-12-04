@@ -60,7 +60,6 @@ export type RoomKind = "dm" | "group" | "unknown"
 
 export type AgentReadActionName = Extract<
   OpenScouterActionName,
-  | "OPEN_SCOUTER_QUOTE"
   | "OPEN_SCOUTER_STATUS"
   | "OPEN_SCOUTER_POLICY_READ"
   | "OPEN_SCOUTER_PENDING_APPROVALS"
@@ -68,7 +67,10 @@ export type AgentReadActionName = Extract<
   | "OPEN_SCOUTER_PORTFOLIO"
 >
 
-export type AgentProposeActionName = Extract<OpenScouterActionName, "OPEN_SCOUTER_PROPOSE_SWAP">
+export type AgentProposeActionName = Extract<
+  OpenScouterActionName,
+  "OPEN_SCOUTER_QUOTE" | "OPEN_SCOUTER_PROPOSE_SWAP"
+>
 
 export type AgentActionName = AgentReadActionName | AgentProposeActionName
 
@@ -653,7 +655,17 @@ export function createRemoteAgentInvoker(
             return { ok: false, error: "invalid_input: natural-language swap text is required" }
           }
           const mode = args["mode"] === "live-quote" ? "live-quote" : "offline-fixture"
-          const response = await client.createNlSwapPlan({ text, mode })
+          const idempotencyKey =
+            typeof args["idempotencyKey"] === "string" && args["idempotencyKey"].length > 0
+              ? args["idempotencyKey"]
+              : undefined
+          const response = await client.createNlSwapPlan({
+            text,
+            mode,
+            channel: "telegram",
+            conversation,
+            ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
+          })
           return { ok: true, data: response }
         }
         if (operation === "market_token") {
@@ -671,6 +683,8 @@ export function createRemoteAgentInvoker(
           const wallet = (rawWallet ? parseWalletAddress(rawWallet) : undefined) ?? options.defaultWallet
           const mode = args["mode"] === "live-rpc" ? "live-rpc" : "offline-fixture"
           const snapshot = await client.getPortfolioSnapshot({
+            channel: "telegram",
+            conversation,
             ...(wallet ? { wallet } : {}),
             mode,
           })
@@ -711,11 +725,17 @@ export function createRemoteAgentInvoker(
           return { ok: true, data: response }
         }
         if (operation === "policy_read") {
-          const policy = await client.readPolicySummary()
+          const policy = await client.readPolicySummary({
+            channel: "telegram",
+            conversation,
+          })
           return { ok: true, data: policy }
         }
         if (operation === "pending_approvals") {
-          const pending = await client.listPendingApprovals()
+          const pending = await client.listPendingApprovals({
+            channel: "telegram",
+            conversation,
+          })
           return { ok: true, data: { pending } }
         }
         const roomId = typeof args["roomId"] === "string" ? args["roomId"] : ""
@@ -1060,11 +1080,11 @@ function makeReadTradingActions(
   const quoteReadAction = guardAction(
     {
       name: "OPEN_SCOUTER_QUOTE",
-      tier: "read",
-      specActionKind: "ActionCheckStatus",
+      tier: "propose",
+      specActionKind: "ActionProposeQuote",
       similes: ["CHECK_SWAP_QUOTE", "PREVIEW_OFFLINE_QUOTE", "PARSE_NL_SWAP_QUOTE"],
       description:
-        "Read-only lookup of offline or natural-language Solana swap quotes with structured clarification. Never signs.",
+        "Owner-only DM action preparing offline or natural-language Solana swap review quotes with structured clarification. Never signs.",
       validate: async (_runtime, message) =>
         Boolean((message.content.text ?? "").trim() || message.content.data),
       handler: async (_runtime, message, _state, actionOptions) =>

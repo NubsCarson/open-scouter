@@ -1,17 +1,30 @@
 import {
   AuthError,
+  parseWalletAddress,
   type ChatChannel,
   type CoreSpec,
   type PairingCodeResponseDto,
   type WalletAddress,
 } from "@open-scouter/core"
 import * as PairingSpec from "../gen/auth__pairing.effect.vibe"
+import {
+  applyRealPairingConformanceEvent,
+  closeRealPairingShellSlot,
+  createRealPairingShellSlot,
+  observeRealPairingShellSlot,
+  type RealPairingShellSlot,
+} from "./conformance-shell.ts"
 import { generatePairingToken, sha256Hex } from "./crypto.ts"
+import { BoundedSlidingWindowLimiter, type AuthRateLimitConfig } from "./rate-limit.ts"
 import type { AuthStore } from "./store.ts"
 
 const TELEGRAM_CONV_RE = /^[0-9]+:[1-9][0-9]*$/
 const TELEGRAM_MSG_ID_RE = /^[1-9][0-9]{0,15}$/
 const PAIRING_TTL_SECONDS = PairingSpec.pairingCodeTtlSeconds
+const DEFAULT_FAILED_LINK_LIMIT: AuthRateLimitConfig = {
+  maxRequests: 20,
+  windowMs: 60_000,
+}
 
 export interface TelegramPairingMetadata {
   readonly forwarded?: boolean
@@ -41,6 +54,7 @@ export interface TelegramMessageAdmissionInput {
 export interface PairingServiceConfig {
   readonly store: AuthStore
   readonly now?: () => number
+  readonly failedLinkRateLimit?: AuthRateLimitConfig
 }
 
 export interface PairingService {
@@ -96,6 +110,9 @@ function telegramMetadataAllowed(
 
 export function createPairingService(config: PairingServiceConfig): PairingService {
   const nowMs = config.now ?? (() => Date.now())
+  const failedLimiter = new BoundedSlidingWindowLimiter(
+    config.failedLinkRateLimit ?? DEFAULT_FAILED_LINK_LIMIT,
+  )
 
   effect function createPairingCode(
     wallet: WalletAddress,
@@ -153,7 +170,18 @@ export function createPairingService(config: PairingServiceConfig): PairingServi
       return { paired: false, text: null }
     }
 
+    const currentNowMs = nowMs()
+    const rateKey = `${channel}:${conversation}`
+    const blocked = try Effect.try({
+      try: () => failedLimiter.isBlocked(rateKey, currentNowMs),
+      catch: (error) => asAuthError("unavailable", error, "Failed evaluating pairing rate limit"),
+    })
+    if (blocked) {
+      return { paired: false, text: null }
+    }
+
     let telegramMessageId: number | undefined = undefined
+    let telegramBotPrefix: string | undefined = undefined
     if (channel === "telegram") {
       const parsedConv = parseTelegramConversation(conversation)
       if (parsedConv === null) {
@@ -167,72 +195,44 @@ export function createPairingService(config: PairingServiceConfig): PairingServi
       }
       telegramMessageId = Number(eventId)
       if (!telegramMetadataAllowed(parsedConv.chatId, metadata)) {
+        try Effect.try({
+          try: () => failedLimiter.recordFailure(rateKey, currentNowMs),
+          catch: (error) => asAuthError("unavailable", error, "Failed recording pairing attempt"),
+        })
         return { paired: false, text: null }
       }
-      const botPrefix = `${parsedConv.botId}:`
-      const existingTelegramLinks = try Effect.try({
-        try: () => config.store.listTelegramChatLinks(),
-        catch: (error) => asAuthError("unavailable", error, "Failed reading Telegram chat links"),
-      })
-      const boundElsewhere = existingTelegramLinks.some(
-        (row) => row.conversation.startsWith(botPrefix) && row.conversation !== conversation,
-      )
-      if (boundElsewhere) {
-        return { paired: false, text: null }
-      }
+      telegramBotPrefix = `${parsedConv.botId}:`
     }
 
-    const nowSeconds = Math.floor(nowMs() / 1000)
+    const nowSeconds = Math.floor(currentNowMs / 1000)
     const rawCode = command.slice(6).trim()
     const codeDigest = try Effect.try({
       try: () => sha256Hex(rawCode),
       catch: (error) => asAuthError("unavailable", error, "Failed hashing pairing code"),
     })
-    const pairing = try Effect.try({
-      try: () => config.store.getActivePairingCode(codeDigest, channel, nowSeconds),
-      catch: (error) => asAuthError("unavailable", error, "Failed reading pairing code"),
-    })
-    const existingLink = try Effect.try({
-      try: () => config.store.getChatLink(channel, conversation),
-      catch: (error) => asAuthError("unavailable", error, "Failed reading chat link"),
-    })
-
-    if (pairing === null) {
-      if (channel === "telegram" && existingLink !== null && telegramMessageId !== undefined) {
-        const watermark = try Effect.try({
-          try: () => config.store.getTelegramPairingWatermark(conversation),
-          catch: (error) => asAuthError("unavailable", error, "Failed reading pairing watermark"),
-        })
-        if (watermark !== null && watermark === telegramMessageId) {
-          return {
-            paired: true,
-            text: "Paired with the local Open Scouter review app.",
-            recovered: true,
-          }
-        }
-      }
-      return { paired: false, text: null }
-    }
-
-    if (existingLink !== null && existingLink.wallet !== pairing.wallet) {
-      return { paired: false, text: null }
-    }
-
-    try Effect.try({
+    const outcome = try Effect.try({
       try: () =>
-        config.store.commitPairingLink({
+        config.store.consumePairingLinkAtomic({
           channel,
           conversation,
-          wallet: pairing.wallet as WalletAddress,
           codeDigest,
+          nowSeconds,
+          telegramBotPrefix,
           telegramMessageId,
         }),
       catch: (error) => asAuthError("unavailable", error, "Failed committing chat pairing"),
     })
+    if (outcome.kind === "rejected") {
+      try Effect.try({
+        try: () => failedLimiter.recordFailure(rateKey, currentNowMs),
+        catch: (error) => asAuthError("unavailable", error, "Failed recording pairing attempt"),
+      })
+      return { paired: false, text: null }
+    }
     return {
       paired: true,
       text: "Paired with the local Open Scouter review app.",
-      recovered: false,
+      recovered: outcome.kind === "recovered",
     }
   }
 
@@ -244,7 +244,12 @@ export function createPairingService(config: PairingServiceConfig): PairingServi
       try: () => config.store.getChatLink(channel, conversation),
       catch: (error) => asAuthError("unavailable", error, "Failed reading chat link"),
     })
-    return link === null ? null : (link.wallet as WalletAddress)
+    if (link === null) return null
+    const parsed = parseWalletAddress(link.wallet)
+    if (parsed === undefined) {
+      throw new AuthError({ code: "unavailable", message: "Stored chat link wallet is invalid" })
+    }
+    return parsed
   }
 
   effect function admitTelegramMessage(
@@ -303,36 +308,43 @@ export interface PairingConformanceController {
 }
 
 export effect function createPairingConformanceController(): PairingConformanceController!! {
-  const states = new Map<string, PairingSpec.PairingState>()
+  const slots = new Map<string, RealPairingShellSlot>()
 
-  function getState(key: string): PairingSpec.PairingState {
-    return states.get(key) ?? PairingSpec.initial
+  effect function getSlot(key: string): RealPairingShellSlot!! {
+    let slot = slots.get(key)
+    if (slot === undefined) {
+      slot = try Effect.orDie(Effect.try(() => createRealPairingShellSlot(key)))
+      slots.set(key, slot)
+    }
+    return slot
   }
 
   return {
     effect reset() {
-      states.clear()
+      for (const slot of slots.values()) {
+        try Effect.orDie(Effect.try(() => closeRealPairingShellSlot(slot)))
+      }
+      slots.clear()
     },
     effect dispatch(key: string, event: PairingSpec.Event, by: CoreSpec.Actor) {
-      const current = getState(key)
-      return effect {
-        const next = try PairingSpec.apply(current, event, by)
-        states.set(key, next)
-        return "accepted" as const
-      } catch () => "refused" as const
+      const slot = try getSlot(key)
+      return try Effect.orDie(
+        Effect.tryPromise(() => applyRealPairingConformanceEvent(slot, event, by)),
+      )
     },
     effect receive(key: string, raw: unknown, by: unknown) {
-      const current = getState(key)
+      const slot = try getSlot(key)
       return effect {
         const parsedEvent = try PairingSpec.decodeEvent(raw)
         const parsedSender = try PairingSpec.decodeSender(by)
-        const next = try PairingSpec.apply(current, parsedEvent, parsedSender)
-        states.set(key, next)
-        return "accepted" as const
+        return try Effect.orDie(
+          Effect.tryPromise(() => applyRealPairingConformanceEvent(slot, parsedEvent, parsedSender)),
+        )
       } catch () => "refused" as const
     },
     effect observe(key: string) {
-      return PairingSpec.publicPairingView(getState(key))
+      const slot = try getSlot(key)
+      return try Effect.orDie(Effect.try(() => observeRealPairingShellSlot(slot)))
     },
   }
 }

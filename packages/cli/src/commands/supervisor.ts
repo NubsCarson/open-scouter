@@ -13,7 +13,23 @@ import { defineCommand } from "../runner.ts";
 import { checkStatePermissions, verifyFixturesProvenance } from "./doctor.ts";
 
 const SERVICE_NAME_RE = /^[a-z][a-z0-9-]*$/;
-const ENV_EXPORT_LINE_RE = /^export ([A-Z_]+)=([A-Za-z0-9_./:@-]+)$/;
+const ENV_EXPORT_PREFIX_RE = /^export\s+([A-Z_][A-Z0-9_]*)=(.+)$/;
+const SAFE_UNQUOTED_ENV_VALUE_RE = /^[A-Za-z0-9_./:@+=-]+$/;
+const BLOCKED_ENV_KEYS = new Set<string>([
+  "PATH",
+  "HOME",
+  "NODE_OPTIONS",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "DYLD_INSERT_LIBRARIES",
+  "DYLD_LIBRARY_PATH",
+  "DYLD_FRAMEWORK_PATH",
+  "IFS",
+  "SHELL",
+  "ENV",
+  "BASH_ENV",
+]);
+const MAX_READY_MARKER_SCAN_BYTES = 512 * 1024;
 
 export interface ServiceHealthProbeConfig {
   readonly url: string;
@@ -52,15 +68,42 @@ interface ManagedChild {
   readonly startedAt: number;
   failures: number;
   readyMarkerSeen: boolean;
+  spawnFailed: boolean;
 }
 
 function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (error: unknown) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
   }
+}
+
+function parseSafeEnvExportLine(line: string): readonly [string, string] | null {
+  const match = ENV_EXPORT_PREFIX_RE.exec(line);
+  if (!match) return null;
+  const key = match[1];
+  const rawVal = match[2].trim();
+  if (rawVal.length === 0 || rawVal.includes("\0") || rawVal.includes("\n") || rawVal.includes("\r")) {
+    return null;
+  }
+  if (rawVal.startsWith("'") && rawVal.endsWith("'") && rawVal.length >= 2) {
+    const inner = rawVal.slice(1, -1);
+    return inner.includes("'") ? null : [key, inner];
+  }
+  if (rawVal.startsWith('"') && rawVal.endsWith('"') && rawVal.length >= 2) {
+    const inner = rawVal.slice(1, -1);
+    if (inner.includes("`") || inner.includes("$(") || /(?:^|[^\\])"/.test(inner)) {
+      return null;
+    }
+    return [key, inner.replaceAll('\\"', '"').replaceAll("\\\\", "\\")];
+  }
+  if (!SAFE_UNQUOTED_ENV_VALUE_RE.test(rawVal)) {
+    return null;
+  }
+  return [key, rawVal];
 }
 
 export function validateServiceConfigs(configs: readonly SupervisedServiceConfig[]): void {
@@ -104,12 +147,21 @@ export function buildServiceEnvironment(
     HOME: baseEnv.HOME ?? os.homedir(),
   };
   if (!service.env_file) return env;
-  const allowed = new Set(service.env_keys ?? []);
+  const stat = fs.lstatSync(service.env_file);
+  if (!stat.isFile()) {
+    throw new Error(`Service "${service.name}" env_file must be a regular non-symlink file.`);
+  }
+  if ((stat.mode & 0o077) !== 0) {
+    throw new Error(`Service "${service.name}" env_file must have private permissions (0600).`);
+  }
+  const allowed = new Set(
+    (service.env_keys ?? []).filter((key) => !BLOCKED_ENV_KEYS.has(key)),
+  );
   const lines = fs.readFileSync(service.env_file, "utf8").split(/\r?\n/);
   for (const line of lines) {
-    const match = ENV_EXPORT_LINE_RE.exec(line.trim());
-    if (match && allowed.has(match[1])) {
-      env[match[1]] = match[2];
+    const parsed = parseSafeEnvExportLine(line.trim());
+    if (parsed && allowed.has(parsed[0])) {
+      env[parsed[0]] = parsed[1];
     }
   }
   return env;
@@ -121,31 +173,57 @@ export async function probeLoopbackHealth(probe: ServiceHealthProbeConfig): Prom
     return false;
   }
   const headers: Record<string, string> = { Accept: "application/json" };
-  if (probe.token_file && fs.existsSync(probe.token_file)) {
-    headers.Authorization = `Bearer ${fs.readFileSync(probe.token_file, "utf8").trim()}`;
+  if (probe.token_file) {
+    try {
+      const tokenStat = fs.lstatSync(probe.token_file);
+      if (tokenStat.isFile()) {
+        headers.Authorization = `Bearer ${fs.readFileSync(probe.token_file, "utf8").trim()}`;
+      }
+    } catch {
+      return false;
+    }
   }
   try {
-    const response = await fetch(probe.url, { headers, signal: AbortSignal.timeout(2_000) });
+    const response = await fetch(probe.url, {
+      headers,
+      redirect: "error",
+      signal: AbortSignal.timeout(2_000),
+    });
     if (!response.ok) return false;
     const payload = (await response.json()) as Record<string, unknown>;
-    return Object.entries(probe.expect).every(([key, expected]) => payload[key] === expected);
+    return Object.entries(probe.expect).every(
+      ([key, expected]) => Object.hasOwn(payload, key) && payload[key] === expected,
+    );
   } catch {
     return false;
   }
 }
 
 function isLoopbackPortOccupied(port: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const socket = net.createConnection({ host: "127.0.0.1", port });
-    socket.once("connect", () => {
-      socket.destroy();
-      resolve(true);
-    });
-    socket.once("error", () => {
-      socket.destroy();
-      resolve(false);
-    });
-  });
+  const socket = net.createConnection({ host: "127.0.0.1", port });
+  const probe = Effect.promise<boolean>(
+    () =>
+      new Promise<boolean>((resolve) => {
+        let settled = false;
+        const finish = (occupied: boolean) => {
+          if (settled) return;
+          settled = true;
+          socket.destroy();
+          resolve(occupied);
+        };
+        socket.once("connect", () => finish(true));
+        socket.once("error", () => finish(false));
+      }),
+  );
+  return Effect.runPromise(
+    Effect.race(probe, Effect.sleep("1 second").pipe(Effect.as(false))).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          socket.destroy();
+        }),
+      ),
+    ),
+  );
 }
 
 function acquireSupervisorLock(stateDir: string): () => void {
@@ -155,14 +233,29 @@ function acquireSupervisorLock(stateDir: string): () => void {
     fd = fs.openSync(lockPath, "wx", 0o600);
   } catch (error: unknown) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    const existingPid = Number.parseInt(fs.readFileSync(lockPath, "utf8").trim(), 10);
+    let raw = "";
+    try {
+      raw = fs.readFileSync(lockPath, "utf8").trim();
+    } catch (readErr: unknown) {
+      if ((readErr as NodeJS.ErrnoException).code !== "ENOENT") throw readErr;
+    }
+    const existingPid = Number.parseInt(raw, 10);
     if (Number.isInteger(existingPid) && existingPid > 0 && isProcessAlive(existingPid)) {
       throw new Error(`Supervisor lock is already held by live PID ${existingPid}.`, { cause: error });
     }
     fs.rmSync(lockPath, { force: true });
     fd = fs.openSync(lockPath, "wx", 0o600);
   }
-  fs.writeFileSync(fd, `${process.pid}\n`, "utf8");
+  try {
+    fs.writeFileSync(fd, `${process.pid}\n`, "utf8");
+  } catch (error: unknown) {
+    try {
+      fs.closeSync(fd);
+    } finally {
+      fs.rmSync(lockPath, { force: true });
+    }
+    throw error;
+  }
   return () => {
     try {
       fs.closeSync(fd);
@@ -193,9 +286,24 @@ async function terminateProcessGroup(child: ChildProcess): Promise<void> {
 
 function checkReadyMarker(stateDir: string, name: string, marker: string, offset: number): boolean {
   const logPath = path.join(stateDir, `${name}-supervised.log`);
-  if (!fs.existsSync(logPath)) return false;
-  const content = fs.readFileSync(logPath, "utf8");
-  return content.slice(offset).includes(marker);
+  let fd: number;
+  try {
+    fd = fs.openSync(logPath, "r");
+  } catch {
+    return false;
+  }
+  try {
+    const fileSize = fs.fstatSync(fd).size;
+    if (fileSize <= offset) return false;
+    const available = fileSize - offset;
+    const toRead = Math.min(available, MAX_READY_MARKER_SCAN_BYTES);
+    const startByte = fileSize - toRead;
+    const buffer = Buffer.allocUnsafe(toRead);
+    const bytesRead = fs.readSync(fd, buffer, 0, toRead, startByte);
+    return buffer.subarray(0, bytesRead).toString("utf8").includes(marker);
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function writeStatusAtomic(stateDir: string, snapshot: RuntimeStatusSnapshot): void {
@@ -260,7 +368,12 @@ export async function runSupervisor(options: {
         if (!running) break;
         let managed = children.get(service.name);
         let ready = false;
-        if (managed && managed.child.exitCode === null && managed.child.signalCode === null) {
+        if (
+          managed &&
+          !managed.spawnFailed &&
+          managed.child.exitCode === null &&
+          managed.child.signalCode === null
+        ) {
           if (service.health) {
             ready = await probeLoopbackHealth(service.health);
           } else if (service.ready_marker) {
@@ -301,17 +414,36 @@ export async function runSupervisor(options: {
                 throw new Error(`Service "${service.name}" port ${port} is already owned by another process.`);
               }
             }
+            const childEnv = buildServiceEnvironment(service, options.env);
             const logPath = path.join(resolvedState, `${service.name}-supervised.log`);
             const logFd = fs.openSync(logPath, "a", 0o600);
             const logOffset = fs.statSync(logPath).size;
             const [executable, ...args] = service.command;
-            const child = spawn(executable, args, {
-              cwd: service.cwd,
-              env: buildServiceEnvironment(service, options.env),
-              stdio: ["ignore", logFd, logFd],
-              detached: true,
+            let child: ChildProcess;
+            try {
+              child = spawn(executable, args, {
+                cwd: service.cwd,
+                env: childEnv,
+                stdio: ["ignore", logFd, logFd],
+                detached: true,
+              });
+            } catch (error: unknown) {
+              fs.closeSync(logFd);
+              throw error;
+            }
+            const spawnedManaged: ManagedChild = {
+              child,
+              logFd,
+              logOffset,
+              startedAt: Date.now(),
+              failures: 0,
+              readyMarkerSeen: false,
+              spawnFailed: false,
+            };
+            child.on("error", () => {
+              spawnedManaged.spawnFailed = true;
             });
-            managed = { child, logFd, logOffset, startedAt: Date.now(), failures: 0, readyMarkerSeen: false };
+            managed = spawnedManaged;
             children.set(service.name, managed);
           }
         }
@@ -319,7 +451,11 @@ export async function runSupervisor(options: {
         statuses[service.name] = {
           pid: managed?.child.pid ?? null,
           ready,
-          running: managed !== undefined && managed.child.exitCode === null && managed.child.signalCode === null,
+          running:
+            managed !== undefined &&
+            !managed.spawnFailed &&
+            managed.child.exitCode === null &&
+            managed.child.signalCode === null,
         };
       }
 
@@ -532,6 +668,18 @@ export const rehearseCommand = defineCommand({
     direction: { kind: "string", description: "Fixture direction to verify (sol-to-usdc, usdc-to-sol, or both)" },
   },
   run: async ({ flags }, ctx) => {
+    if (
+      flags.direction !== undefined &&
+      flags.direction !== "sol-to-usdc" &&
+      flags.direction !== "usdc-to-sol" &&
+      flags.direction !== "both"
+    ) {
+      return {
+        ok: false,
+        message: '--direction must be "sol-to-usdc", "usdc-to-sol", or "both".',
+        exitCode: 2,
+      };
+    }
     const provenance = verifyFixturesProvenance(ctx.rootDir);
     const directions: readonly ("sol-to-usdc" | "usdc-to-sol")[] =
       flags.direction === "sol-to-usdc"
@@ -587,7 +735,24 @@ export const rehearseCommand = defineCommand({
       stateValidation,
     };
     if (!ok) {
-      return { ok: false, message: "One or more rehearsal checks failed.", data, exitCode: 1 };
+      const failureLines = [
+        `[${provenance.ok ? "ok" : "fail"}] provenance: ${provenance.detail}`,
+        ...fixtureChecks.map(
+          (f) => `[${f.valid ? "ok" : "fail"}] fixture(${f.direction}): ${f.valid ? `min ${f.minimumOutput}` : "invalid"}`,
+        ),
+        `[${sqliteOk ? "ok" : "fail"}] node:sqlite`,
+        `[${pgliteOk ? "ok" : "fail"}] pglite`,
+        ...(stateValidation
+          ? [`[${stateValidation.ok ? "ok" : "fail"}] state: ${stateValidation.detail}`]
+          : []),
+      ];
+      return {
+        ok: false,
+        message: "One or more rehearsal checks failed.",
+        data,
+        lines: failureLines,
+        exitCode: 1,
+      };
     }
     return {
       ok: true,

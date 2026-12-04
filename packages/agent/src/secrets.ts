@@ -4,7 +4,8 @@ import { createHash } from "node:crypto"
 const PAIRING_COMMAND_RE = /^\/link\s+([A-Za-z0-9_-]{24})$/
 const TELEGRAM_BOT_TOKEN_RE = /\b[0-9]{4,20}:[A-Za-z0-9_-]{25,}\b/g
 const PAIRING_INLINE_RE = /\/link\s+[A-Za-z0-9_-]{24}\b/g
-const LOGIN_LINK_RE = /https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/[^\s]*?(?:login|token|secret)=[^\s&]+/gi
+const LOGIN_LINK_RE =
+  /https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/(?:login(?:#[^\s]+|\?[^\s]+)|[^\s]*?(?:login|token|secret)=[^\s&]+)/gi
 const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*/gi
 const SAFE_PLAN_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/
 
@@ -40,7 +41,7 @@ export function buildSafeReviewUrl(reviewOrigin: string, planId: string): string
   if (!SAFE_PLAN_ID_RE.test(trimmed)) {
     throw new Error("Invalid plan identifier for review link")
   }
-  return `${origin}/?plan=${encodeURIComponent(trimmed)}`
+  return `${origin}/?review=${encodeURIComponent(trimmed)}`
 }
 
 export function sanitizePairingCommand(text: string): SanitizedPairingCommand {

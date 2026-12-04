@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Duration, Effect, Layer } from "effect"
+import { Duration, Effect, Layer, Schema } from "effect"
 import { describe, expect, it } from "vitest"
 import {
   AgentBridgeError,
@@ -30,6 +30,7 @@ import {
 } from "@open-scouter/core"
 import {
   acquireStateLock,
+  containsSensitiveSecret,
   createApprovalRequiredEvaluator,
   createCerebrasChatClient,
   createLocalAgentInvoker,
@@ -43,11 +44,13 @@ import {
   createTelegrafTransport,
   loadOrInitActivationWatermark,
   openPGliteMemoryStore,
+  redactSecrets,
   type ElizaMemoryLike,
   type ElizaRuntimeLike,
   type SentMessage,
   type TelegramTransportAdapter,
 } from "../src/index.vibe"
+import * as AgentSpec from "../gen/agent.effect.vibe"
 import { driver as agentConformanceDriver } from "./drivers/agent.ts"
 
 const TEST_BOT_TOKEN = "123456:abcdefghijklmnopqrstuvwxyz123456"
@@ -100,6 +103,7 @@ async function startLoopbackHttpServer(
     origin: `http://127.0.0.1:${String(address.port)}`,
     close: () =>
       new Promise<void>((resolve, reject) => {
+        server.closeAllConnections()
         server.close((err) => (err ? reject(err) : resolve()))
       }),
   }
@@ -210,7 +214,7 @@ describe('Open Scouter Agent Plugin & Steward PR #932 Guard (spec/agent/index.md
               {
                 planId,
                 status: "pending_approval",
-                reviewUrl: `http://127.0.0.1:8782/?plan=${planId}`,
+                reviewUrl: `http://127.0.0.1:8782/?review=${planId}`,
               },
             ]),
           listScopedFacts: (roomId, entityId) =>
@@ -322,7 +326,7 @@ describe('Open Scouter Agent Plugin & Steward PR #932 Guard (spec/agent/index.md
     expect(ownerProposeRes.success).toBe(true)
     expect(ownerProposeRes.pendingApproval).toEqual({
       planId,
-      reviewUrl: `http://127.0.0.1:8782/?plan=${planId}`,
+      reviewUrl: `http://127.0.0.1:8782/?review=${planId}`,
     })
     expect(quoteInvocations).toBe(1)
 
@@ -336,7 +340,7 @@ describe('Open Scouter Agent Plugin & Steward PR #932 Guard (spec/agent/index.md
       { data: { lastActionResult: ownerProposeRes } },
     )
     expect(evalResult?.requiresApproval).toBe(true)
-    expect(evalResult?.reviewUrl).toBe(`http://127.0.0.1:8782/?plan=${planId}`)
+    expect(evalResult?.reviewUrl).toBe(`http://127.0.0.1:8782/?review=${planId}`)
     expect(evalResult?.text).not.toContain(TEST_BOT_TOKEN)
     expect(evalResult?.text).not.toContain(TEST_BRIDGE_KEY)
 
@@ -380,12 +384,39 @@ describe('Open Scouter Agent Plugin & Steward PR #932 Guard (spec/agent/index.md
         res.end("unauthorized")
         return
       }
-      if (req.url === "/v1/policy" && req.method === "GET") {
+      const parsedReqUrl = new URL(req.url ?? "/", "http://127.0.0.1")
+      if (parsedReqUrl.pathname === "/v1/policy" && req.method === "GET") {
+        expect(parsedReqUrl.searchParams.get("channel")).toBe("telegram")
+        expect(parsedReqUrl.searchParams.get("conversation")).toBe("123456:111")
         res.setHeader("content-type", "application/json")
         res.end(JSON.stringify({ policy_version: POLICY_VERSION, caps: DEFAULT_STEWARD_POLICY_CAPS }))
         return
       }
-      if (req.url === "/v1/bridge" && req.method === "POST") {
+      if (parsedReqUrl.pathname === "/v1/actions" && req.method === "GET") {
+        expect(parsedReqUrl.searchParams.get("state")).toBe("pending_approval")
+        expect(parsedReqUrl.searchParams.get("channel")).toBe("telegram")
+        expect(parsedReqUrl.searchParams.get("conversation")).toBe("123456:111")
+        res.setHeader("content-type", "application/json")
+        res.end(
+          JSON.stringify({
+            pending: [
+              {
+                plan_id: planId,
+                status: "pending_approval",
+                expires_at: "2026-12-01T05:00:00.000Z",
+                venue: "Jupiter / Orca Whirlpools",
+                input_asset: "SOL",
+                output_asset: "USDC",
+                input_amount: "100000000",
+                minimum_output: "18449290",
+                slippage_bps: 50,
+              },
+            ],
+          }),
+        )
+        return
+      }
+      if (parsedReqUrl.pathname === "/v1/bridge" && req.method === "POST") {
         const body = JSON.parse(bodyText) as { readonly text: string }
         res.setHeader("content-type", "application/json")
         if (body.text === "/quote") {
@@ -412,7 +443,17 @@ describe('Open Scouter Agent Plugin & Steward PR #932 Guard (spec/agent/index.md
       const remotePropose = remotePlugin.actions.find((a) => a.name === "OPEN_SCOUTER_PROPOSE_SWAP")!
       const remoteRes = await remotePropose.handler(fakeRuntime, dmMessage)
       expect(remoteRes.success).toBe(true)
-      expect(remoteRes.pendingApproval?.reviewUrl).toBe(`${bridgeServer.origin}/?plan=${planId}`)
+      expect(remoteRes.pendingApproval?.reviewUrl).toBe(`${bridgeServer.origin}/?review=${planId}`)
+      const remotePolicyRes = await remotePlugin.actions
+        .find((a) => a.name === "OPEN_SCOUTER_POLICY_READ")!
+        .handler(fakeRuntime, dmMessage)
+      expect(remotePolicyRes.success).toBe(true)
+      expect(remotePolicyRes.text).toContain(POLICY_VERSION)
+      const remotePendingRes = await remotePlugin.actions
+        .find((a) => a.name === "OPEN_SCOUTER_PENDING_APPROVALS")!
+        .handler(fakeRuntime, dmMessage)
+      expect(remotePendingRes.success).toBe(true)
+      expect(remotePendingRes.text).toContain(`${bridgeServer.origin}/?review=${planId}`)
     } finally {
       await bridgeServer.close()
     }
@@ -1102,7 +1143,7 @@ describe('Telegram Secret Isolation, PGlite Receipt-Backed Memory, Photo Fence, 
             role: "SenderOwnerDm",
             isPhoto: false,
             isPairingCmd: false,
-            rawPairing: "link-secret-1",
+            rawPairing: Schema.decodeUnknownSync(AgentSpec.Schemas.SecretPairingInput)("link-secret-1"),
             wantWrite: true,
             wantStream: false,
           },
@@ -1416,10 +1457,35 @@ describe('Phase 2 Market Research, Portfolio, & Natural-Language Swap Journeys (
       roomId: "room-owner-dm",
       content: { text: "swap 0.1 SOL to USDC" },
     })).toBe(false)
+    expect(await quoteAction.validate(fakeRuntime, {
+      entityId: "entity-owner",
+      roomId: "room-owner-dm",
+      content: { text: "/quote swap 0.1 SOL to USDC" },
+    })).toBe(false)
     photoTurn = false
 
-    const nlClarifyRes = await quoteAction.handler(fakeRuntime, {
+    expect(quoteAction.tier).toBe("propose")
+    expect(quoteAction.specActionKind).toBe("ActionProposeQuote")
+    expect(await quoteAction.validate(fakeRuntime, {
       entityId: "entity-guest",
+      roomId: "room-owner-dm",
+      content: { text: "/quote .1" },
+    })).toBe(false)
+    const guestQuoteRejected = await quoteAction.handler(fakeRuntime, {
+      entityId: "entity-guest",
+      roomId: "room-owner-dm",
+      content: { text: "/quote .1" },
+    })
+    expect(guestQuoteRejected.success).toBe(false)
+    expect(guestQuoteRejected.error).toBe("unauthorized")
+    expect(await quoteAction.validate(fakeRuntime, {
+      entityId: "entity-owner",
+      roomId: "room-public-group",
+      content: { text: "/quote swap 0.1 SOL to USDC" },
+    })).toBe(false)
+
+    const nlClarifyRes = await quoteAction.handler(fakeRuntime, {
+      entityId: "entity-owner",
       roomId: "room-owner-dm",
       content: { text: "/quote .1" },
     })
@@ -1429,7 +1495,7 @@ describe('Phase 2 Market Research, Portfolio, & Natural-Language Swap Journeys (
     expect(nlClarifyRes.pendingApproval).toBeUndefined()
 
     const nlRejectedRes = await quoteAction.handler(fakeRuntime, {
-      entityId: "entity-guest",
+      entityId: "entity-owner",
       roomId: "room-owner-dm",
       content: { text: "swap 0.1 SOL to USDC mainnet send" },
     })
@@ -1444,7 +1510,7 @@ describe('Phase 2 Market Research, Portfolio, & Natural-Language Swap Journeys (
     expect(nlReadyRes.success).toBe(true)
     expect(nlReadyRes.pendingApproval).toEqual({
       planId,
-      reviewUrl: `http://127.0.0.1:8782/?plan=${planId}`,
+      reviewUrl: `http://127.0.0.1:8782/?review=${planId}`,
     })
     expect(nlReadyRes.text).toContain("Browser approval required before Steward signing")
 
@@ -1470,11 +1536,28 @@ describe('Phase 2 Market Research, Portfolio, & Natural-Language Swap Journeys (
         return
       }
       if (parsedUrl.pathname === "/v1/portfolio") {
+        if (
+          parsedUrl.searchParams.get("channel") !== "telegram" ||
+          !parsedUrl.searchParams.get("conversation")
+        ) {
+          res.statusCode = 401
+          res.end(JSON.stringify({ code: "unauthenticated", message: "Missing bridge conversation" }))
+          return
+        }
         res.end(JSON.stringify(portfolioSnapshot))
         return
       }
       if (parsedUrl.pathname === "/v1/swap-plans/nl" && req.method === "POST") {
-        const body = JSON.parse(bodyText) as { readonly text: string }
+        const body = JSON.parse(bodyText) as {
+          readonly text: string
+          readonly channel?: string
+          readonly conversation?: string
+        }
+        if (body.channel !== "telegram" || !body.conversation) {
+          res.statusCode = 401
+          res.end(JSON.stringify({ code: "unauthenticated", message: "Missing bridge conversation" }))
+          return
+        }
         res.end(JSON.stringify(buildNlResponse(body.text)))
         return
       }
@@ -1574,7 +1657,7 @@ describe('Phase 2 Market Research, Portfolio, & Natural-Language Swap Journeys (
       expect(tgPriceOrca.replyText).toContain("Orca (orca)")
       expect(tgPriceOrca.replyText).toContain("Source: defillama")
 
-      const tgPortfolio = await worker.handleUpdate({
+      const tgUnpairedPortfolio = await worker.handleUpdate({
         message: {
           message_id: 42,
           date: 1_700_000_710,
@@ -1583,13 +1666,25 @@ describe('Phase 2 Market Research, Portfolio, & Natural-Language Swap Journeys (
           text: "/portfolio",
         },
       })
+      expect(tgUnpairedPortfolio.kind).toBe("portfolio")
+      expect(tgUnpairedPortfolio.replyText).toContain("Link a browser wallet")
+      expect(
+        await memoryStore.listFacts({ roomId: "telegram-room:222", entityId: "default:222" }),
+      ).toHaveLength(0)
+
+      const tgPortfolio = await worker.handleUpdate({
+        message: {
+          message_id: 420,
+          date: 1_700_000_711,
+          chat: { id: 111, type: "private" },
+          from: { id: 111, is_bot: false },
+          text: "/portfolio",
+        },
+      })
       expect(tgPortfolio.kind).toBe("portfolio")
       expect(tgPortfolio.replyText).toContain(stewardWallet)
       expect(tgPortfolio.machineState?.factCount).toBe(0)
       expect(tgPortfolio.machineState?.proposedQuotes).toBe(0)
-      expect(
-        await memoryStore.listFacts({ roomId: "telegram-room:222", entityId: "default:222" }),
-      ).toHaveLength(0)
 
       const tgBareQuote = await worker.handleUpdate({
         message: {
@@ -1628,7 +1723,7 @@ describe('Phase 2 Market Research, Portfolio, & Natural-Language Swap Journeys (
       })
       expect(tgNlReady.kind).toBe("quote")
       expect(tgNlReady.replyText).toContain(`Review ID: ${planId}`)
-      expect(tgNlReady.replyText).toContain(`${bridgeServer.origin}/?plan=${planId}`)
+      expect(tgNlReady.replyText).toContain(`${bridgeServer.origin}/?review=${planId}`)
       expect(tgNlReady.machineState?.proposedQuotes).toBe(2)
 
       await agentConformanceDriver.reset()
@@ -1647,7 +1742,7 @@ describe('Phase 2 Market Research, Portfolio, & Natural-Language Swap Journeys (
             role: "SenderUser",
             isPhoto: true,
             isPairingCmd: false,
-            rawPairing: "",
+            rawPairing: Schema.decodeUnknownSync(AgentSpec.Schemas.SecretPairingInput)(""),
             wantWrite: false,
             wantStream: false,
           },
@@ -1689,6 +1784,194 @@ describe('Phase 2 Market Research, Portfolio, & Natural-Language Swap Journeys (
       await worker.stop()
       await memoryStore.close()
       await bridgeServer.close()
+      await rm(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  it('hardens login fragment redaction, PGlite recent-message ordering, Cerebras HTTPS/SSE bounds, false pairing rejection, and TurnPlanning recovery under mid-turn errors (spec/agent/index.md, "Bounded turn lifecycle, sender authorization, receipt gating, and crash recovery")', async () => {
+    const fragmentLoginUrl = "http://127.0.0.1:8782/login#secretFragmentToken0123456789abcdef"
+    expect(containsSensitiveSecret(`Open ${fragmentLoginUrl}`)).toBe(true)
+    expect(redactSecrets(`Open ${fragmentLoginUrl}`)).toBe("Open [REDACTED_LOGIN_LINK]")
+    expect(containsSensitiveSecret(`http://127.0.0.1:8782/?review=${TEST_PLAN_ID}`)).toBe(false)
+
+    expect(() =>
+      createCerebrasChatClient({
+        baseUrl: "http://api.cerebras.ai/v1",
+        apiKey: "secret-key",
+      }),
+    ).toThrow(/https/i)
+
+    const oversizedSse = await startLoopbackHttpServer((_req, res) => {
+      res.setHeader("content-type", "text/event-stream")
+      const chunk = "x".repeat(65_536)
+      for (let i = 0; i < 6; i += 1) {
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: chunk } }] })}\n\n`)
+      }
+      res.write("data: [DONE]\n\n")
+      res.end()
+    })
+    try {
+      const sseClient = createCerebrasChatClient({
+        baseUrl: oversizedSse.origin,
+        apiKey: "test-key",
+      })
+      await expect(
+        sseClient.stream({ messages: [{ role: "user", content: "hi" }] }, () => {}),
+      ).rejects.toThrow(/256 KiB/i)
+    } finally {
+      await oversizedSse.close()
+    }
+
+    const memStore = await openPGliteMemoryStore({ agentId: "open-scouter-recent-msg-test" })
+    const recentScope = { roomId: "room-recent", entityId: "entity-recent" }
+    try {
+      const baseMs = Date.parse("2026-12-01T00:00:00.000Z")
+      for (let i = 1; i <= 25; i += 1) {
+        await memStore.saveMessage(recentScope, {
+          text: `turn-${String(i).padStart(2, "0")}`,
+          senderEntityId: recentScope.entityId,
+          createdAt: new Date(baseMs + i * 1000),
+        })
+      }
+      const latest5 = await memStore.listMessages(recentScope, 5)
+      expect(latest5.map((m) => m.content.text)).toEqual([
+        "turn-21",
+        "turn-22",
+        "turn-23",
+        "turn-24",
+        "turn-25",
+      ])
+    } finally {
+      await memStore.close()
+    }
+    await expect(memStore.listMessages(recentScope, 5)).rejects.toThrow(/closed/i)
+
+    const tempDir = await mkdtemp(join(tmpdir(), "open-scouter-agent-recovery-"))
+    const workerStore = await openPGliteMemoryStore({ agentId: "open-scouter-recovery-agent" })
+    const transport = createRecordingTransport()
+    let failNextChat = true
+    let failPairing = true
+    let inFlightChat = 0
+    let maxConcurrentChat = 0
+
+    const worker = createTelegramWorker({
+      botToken: TEST_BOT_TOKEN,
+      stateDir: join(tempDir, "state"),
+      sharedMode: true,
+      reviewOrigin: "http://127.0.0.1:8782",
+      memoryStore: workerStore,
+      transport: transport.adapter,
+      bridgeClient: {
+        sendBridgeEvent(input) {
+          if (input.text.startsWith("/link ") && failPairing) {
+            return Promise.reject(new Error("Invalid pairing code"))
+          }
+          return Promise.resolve({ text: "Paired." })
+        },
+        createNlSwapPlan() {
+          return Promise.reject(new Error("Upstream 500"))
+        },
+      },
+      chatClient: {
+        baseUrl: "http://127.0.0.1:19999/v1",
+        model: "gpt-oss-120b",
+        complete: () => Promise.resolve({ text: "ok", model: "gpt-oss-120b" }),
+        async stream() {
+          inFlightChat += 1
+          maxConcurrentChat = Math.max(maxConcurrentChat, inFlightChat)
+          try {
+            await waitMs(15)
+            if (failNextChat) {
+              failNextChat = false
+              throw new Error("Simulated mid-turn stream failure")
+            }
+            return { text: "Recovered cleanly.", model: "gpt-oss-120b" }
+          } finally {
+            inFlightChat -= 1
+          }
+        },
+      },
+      acceptAfterSeconds: 1_700_000_000,
+    })
+
+    try {
+      await worker.start()
+      const failedLink = await worker.handleUpdate({
+        message: {
+          message_id: 1,
+          date: 1_700_000_100,
+          chat: { id: 333, type: "private" },
+          from: { id: 333, is_bot: false },
+          text: `/link ${TEST_PAIRING_CODE}`,
+        },
+      })
+      expect(failedLink.handled).toBe(false)
+
+      const unlinkedQuote = await worker.handleUpdate({
+        message: {
+          message_id: 2,
+          date: 1_700_000_101,
+          chat: { id: 333, type: "private" },
+          from: { id: 333, is_bot: false },
+          text: "/quote",
+        },
+      })
+      expect(unlinkedQuote.replyText).toContain("Link a browser wallet")
+
+      failPairing = false
+      const okLink = await worker.handleUpdate({
+        message: {
+          message_id: 3,
+          date: 1_700_000_102,
+          chat: { id: 333, type: "private" },
+          from: { id: 333, is_bot: false },
+          text: `/link ${TEST_PAIRING_CODE}`,
+        },
+      })
+      expect(okLink.handled).toBe(true)
+
+      const failedQuote = await worker.handleUpdate({
+        message: {
+          message_id: 4,
+          date: 1_700_000_103,
+          chat: { id: 333, type: "private" },
+          from: { id: 333, is_bot: false },
+          text: "/quote swap 0.1 SOL to USDC",
+        },
+      })
+      expect(failedQuote.replyText).toContain("unavailable")
+      expect(worker.getMachineState(333).phase).not.toBe("TurnPlanning")
+
+      const [firstChatRes, secondChatRes] = await Promise.allSettled([
+        worker.handleUpdate({
+          message: {
+            message_id: 5,
+            date: 1_700_000_104,
+            chat: { id: 333, type: "private" },
+            from: { id: 333, is_bot: false },
+            text: "Tell me the first concurrent story",
+          },
+        }),
+        worker.handleUpdate({
+          message: {
+            message_id: 6,
+            date: 1_700_000_105,
+            chat: { id: 333, type: "private" },
+            from: { id: 333, is_bot: false },
+            text: "Tell me the second concurrent story",
+          },
+        }),
+      ])
+      expect(maxConcurrentChat).toBe(1)
+      expect(firstChatRes.status).toBe("rejected")
+      expect(secondChatRes.status).toBe("fulfilled")
+      if (secondChatRes.status === "fulfilled") {
+        expect(secondChatRes.value.replyText).toBe("Recovered cleanly.")
+      }
+      expect(worker.getMachineState(333).phase).not.toBe("TurnPlanning")
+    } finally {
+      await worker.stop()
+      await workerStore.close()
       await rm(tempDir, { recursive: true, force: true })
     }
   })

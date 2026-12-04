@@ -9,7 +9,7 @@ description: Connect to, research Solana markets with, and draft Steward-governe
 
 # Open Scouter Agent Skill
 
-Open Scouter (v${OPEN_SCOUTER_VERSION}) is a 100% MIT-licensed, formally verified, local-first Solana trading agent built on VibeStack, Steward custody, and elizaOS (**428/428 Dafny obligations proved**).
+Open Scouter (v${OPEN_SCOUTER_VERSION}) is a 100% MIT-licensed, formally verified, local-first Solana trading agent built on VibeStack v0.3.0, Steward custody, and elizaOS (**428/428 Dafny obligations proved**).
 
 You are acting as the user's primary interface to Open Scouter. Follow this skill to handle **everything end-to-end** — checking prerequisites, cloning/building, asking the user 2 quick plain-English setup questions, starting the loopback server, registering the local \`stdio\` MCP server, and handing the user a browser link ONLY when human-airgap approval or secret entry is required.
 
@@ -28,7 +28,7 @@ When the user hands you this skill and asks you to set up or connect Open Scoute
    - Check existing local paths (e.g. current working directory or \`~/open-scouter\`). If not present yet, clone \`https://github.com/NubsCarson/open-scouter.git\` and run \`pnpm install && pnpm build\`.
    - If the offline LiteSVM fixture ELFs are missing under \`fixtures/\`, run \`pnpm cli doctor --json\` and fetch/gzip the two mainnet ELFs matching \`fixtures/program-provenance.json\` when the user wants local OB-02 simulation.
 3. **Ask the user 2 quick plain-English setup questions before starting:**
-   - **Execution Mode:** *Offline Fixture* (verified local LiteSVM OB-02 Solana swaps, zero live RPC risk — recommended first) or *Live Quote Preview* (read-only Jupiter v2 quotes + DexScreener/DeFiLlama market data, \`mainnetSendEnabled: false\`)?
+   - **Execution Mode:** *Offline Fixture* (\`strict-whirlpool-route-v2\` verified local LiteSVM OB-02 Solana swaps, zero live RPC risk — recommended first) or *Live Quote Preview* (\`general-jupiter-sim\` read-only Jupiter v2 quotes + Solana RPC balance-delta simulation + DexScreener/DeFiLlama market data, \`mainnetSendEnabled: false\`)?
    - **Interfaces to Connect:** Should we wire the local \`stdio\` MCP server into your active coding agent now, pair Telegram (\`/link\`), and/or use the CLI directly?
 4. **Start the loopback server and register the local \`stdio\` MCP server automatically:**
    - Probe \`GET ${baseOrigin}/v1/fixture\`. If not running yet (and local Steward/bridge env vars are set outside chat), start \`pnpm cli serve --state <private-state-dir> --port 8782 --direction sol-to-usdc\` on loopback \`127.0.0.1:8782\` and verify HTTP \`200\` with \`"custody": "steward"\`.
@@ -41,23 +41,23 @@ When the user hands you this skill and asks you to set up or connect Open Scoute
 ## Hard Steward Security Airgap Rules (NEVER Violate)
 
 1. **NEVER ask the user to paste \`OPEN_SCOUTER_STEWARD_PASSWORD\`, \`OPEN_SCOUTER_BRIDGE_KEY\`, Telegram bot tokens, \`BIRDEYE_API_KEY\`, seed phrases, or private keys into chat.**
-2. **NEVER attempt to self-approve a swap or mutate Steward custody policies.** Owner routes (\`/v1/custody/policy\`, \`/v1/custody/policies\`, \`/v1/agent-wallet\`, \`/v1/swap-plans/:id/approve\`) strictly reject bridge tokens with HTTP \`401\`, and the MCP server exposes **zero** signing or mutation tools.
+2. **NEVER attempt to self-approve a swap or mutate Steward custody policies.** Owner mutation routes (\`PUT /v1/custody/policy\`, \`PUT /v1/custody/policies\`, \`/v1/agent-wallet\`, \`/v1/swap-plans/:id/approve\`) strictly reject bridge tokens with HTTP \`401\`, and the MCP server exposes **zero** signing or mutation tools.
 3. **Always verify before proposing.** Draft swap intents via \`open_scouter_quote\`, \`POST ${baseOrigin}/v1/swap-plans/nl\`, or \`pnpm cli quote\`; if the parser returns \`"clarify"\`, ask the user the exact clarification question instead of guessing.
 4. **Always hand the browser review link to the human.** When a swap plan is ready, share the exact pair, input amount, minimum output floor, slippage bps, and \`${baseOrigin}/?review=<plan_id>\` so the human verifies the SHA-256 digest and clicks **Approve & Sign with Steward**.
-5. **Mainnet send is disabled by default (\`mainnetSendEnabled: false\`).** Live quote previews are strictly read-only unless explicitly opted in locally.
+5. **Mainnet send is disabled by default (\`mainnetSendEnabled: false\`).** Live quote previews (\`general-jupiter-sim\`, \`--verify-sim\`) are strictly read-only unless explicitly opted in locally.
 
 ---
 
 ## 1. Local \`stdio\` MCP Server (6 Strictly Airgap-Safe Tools)
 
-Register Open Scouter in Codex, Claude Code, Antigravity, Cursor, OpenClaw, or Hermes:
+Register Open Scouter in Codex, Claude Code, Antigravity, Cursor, OpenClaw, or Hermes (using \`-s\` so \`pnpm\` suppresses wrapper banners on \`stdout\`):
 
 \`\`\`json
 {
   "mcpServers": {
     "open-scouter": {
       "command": "pnpm",
-      "args": ["--dir", "<repo>", "cli", "mcp"]
+      "args": ["-s", "--dir", "<repo>", "cli", "mcp"]
     }
   }
 }
@@ -70,27 +70,29 @@ pnpm cli mcp --describe --json
 \`\`\`
 
 Exposed tools (strictly read-only / draft-only — zero signing, zero policy mutation, zero secret reads):
-- \`open_scouter_quote\` — Parse a natural-language swap request into a verified read-only quote preview or clarification prompt (\`mainnetSendEnabled: false\`, \`stewardApprovalRequired: true\`)
+- \`open_scouter_quote\` — Parse a natural-language swap request into a verified read-only quote preview or clarification prompt (\`offline-fixture\` \`strict-whirlpool-route-v2\` or \`live-quote\` \`general-jupiter-sim\` with optional \`verifySim\` + \`taker\`, \`mainnetSendEnabled: false\`, \`stewardApprovalRequired: true\`)
 - \`open_scouter_market_token\` — DexScreener (+ optional local \`BIRDEYE_API_KEY\`) Solana token snapshot
 - \`open_scouter_market_protocol\` — DeFiLlama protocol TVL, 1d change, and chains
-- \`open_scouter_portfolio\` — Read-only Steward wallet SOL and SPL token balances
+- \`open_scouter_portfolio\` — Read-only Steward wallet SOL and SPL token balances (\`offline-fixture\` or \`live-rpc\`)
 - \`open_scouter_status\` — Local version, fixture ELF SHA-256 provenance, and Steward airgap status
-- \`open_scouter_policy_read\` — Read-only Steward spending caps, allowed venues, and Solana program allowlist
+- \`open_scouter_policy_read\` — Read-only Steward spending caps, frozen status, allowed venues, and Solana program allowlist from \`steward_policies\`
 
 ---
 
 ## 2. Local Loopback HTTP API (\`${baseOrigin}\`)
 
-All mutating requests require matching \`Host\` and \`Origin: ${baseOrigin}\` headers. Read-only market and NL drafting routes accept either a paired bridge token (\`Authorization: Bearer <OPEN_SCOUTER_BRIDGE_KEY>\`) or an authenticated browser owner session token.
+All mutating requests require matching \`Host\` and \`Origin: ${baseOrigin}\` headers. Read-only market, policy, pending-approval, and NL drafting routes accept either a paired bridge token (\`Authorization: Bearer <OPEN_SCOUTER_BRIDGE_KEY>\` with \`channel\` + \`conversation\`) or an authenticated browser owner session token.
 
 ### Public Discovery
-- \`GET ${baseOrigin}/SKILL.md\` — This agent skill document
+- \`GET ${baseOrigin}/SKILL.md\` — Live agent skill document bound to the active loopback origin
 - \`GET ${baseOrigin}/v1/fixture\` — Active offline fixture configuration (\`custody: "steward"\`, direction, pair, slippage)
 
-### Read-Only Market Research & Portfolio
+### Read-Only Market Research, Portfolio, Policy & Pending Reviews
 - \`GET ${baseOrigin}/v1/market/token?query=SOL\` — Solana token snapshot via DexScreener (+ optional Birdeye enrichment when configured locally) with price, 24h change, volume, liquidity, FDV, source, and timestamp
 - \`GET ${baseOrigin}/v1/market/protocol?slug=jupiter\` — DeFiLlama protocol TVL, 1d change, and chains
-- \`GET ${baseOrigin}/v1/portfolio?mode=offline-fixture\` — Steward wallet balances and estimated USD valuation (\`offline-fixture\` or \`live-rpc\`)
+- \`GET ${baseOrigin}/v1/portfolio?mode=offline-fixture&channel=telegram&conversation=<botId>:<chatId>\` — Steward wallet balances and estimated USD valuation (\`offline-fixture\` or \`live-rpc\`)
+- \`GET ${baseOrigin}/v1/policy?channel=telegram&conversation=<botId>:<chatId>\` — Read-only Steward policy version and spending caps (\`BridgePolicySummaryDto\`)
+- \`GET ${baseOrigin}/v1/actions?state=pending_approval&channel=telegram&conversation=<botId>:<chatId>\` — Read-only list of swap plans awaiting human browser Steward approval (\`PendingApprovalsResponseDto\`)
 
 ### Natural-Language Swap Drafting (Never Signs)
 - \`POST ${baseOrigin}/v1/swap-plans/nl\`
@@ -102,7 +104,7 @@ All mutating requests require matching \`Host\` and \`Origin: ${baseOrigin}\` he
     "conversation": "<botId>:<chatId>"
   }
   \`\`\`
-  - Returns \`parse.status = "clarify"\` (with \`question\` and \`missingFields\`), \`"rejected"\` (with \`reason\`), or \`"ready"\` with a prepared \`plan\` (\`plan_id\`, \`minimum_output\`, \`message_sha256\`, \`custody: "steward"\`) or read-only \`liveQuote\` (\`mainnetSendEnabled: false\`).
+  - Returns \`parse.status = "clarify"\` (with \`question\` and \`missingFields\`), \`"rejected"\` (with \`reason\`), or \`"ready"\` with a prepared \`plan\` (\`plan_id\`, \`minimum_output\`, \`message_sha256\`, \`custody: "steward"\`) or read-only \`liveQuote\` (\`general-jupiter-sim\`, \`mainnetSendEnabled: false\`).
   - Hand the human \`${baseOrigin}/?review=<plan_id>\` to approve and sign with Steward.
 
 ### Paired Chat Bridge
@@ -113,24 +115,29 @@ All mutating requests require matching \`Host\` and \`Origin: ${baseOrigin}\` he
 ## 3. Local CLI Reference (\`--json\`)
 
 \`\`\`sh
-# Diagnostics, MCP tool catalog, & fixture/LiteSVM rehearsal
+# Diagnostics, workspace status, MCP tool catalog, & fixture/LiteSVM rehearsal
 pnpm cli doctor --json
+pnpm cli status --json
 pnpm cli rehearse --json
 pnpm cli mcp --describe --json
 
-# Read-only market research & portfolio
+# Read-only market research & portfolio (offline fixture or live Solana RPC)
 pnpm cli market --token SOL --protocol jupiter --json
 pnpm cli market --token SOL --offline --json
+pnpm cli market --portfolio <wallet-pubkey> --mode live-rpc --json
 
-# Natural-language swap quote preview (read-only, Steward approval required)
+# Natural-language swap quote preview (offline OB-02 or live general-jupiter-sim)
 pnpm cli quote "swap 0.05 SOL to USDC max 50 bps" --json
+pnpm cli quote "swap 0.1 SOL to BONK max 50 bps" --mode live-quote --verify-sim --taker <wallet-pubkey> --json
 
-# Serve the unified loopback API + minimal browser airgap UI
+# Serve the unified loopback API + browser airgap UI, or run manual foreground supervisor
 pnpm cli serve --state /path/to/private/state --port 8782 --direction sol-to-usdc
+pnpm cli up --state /path/to/private/state --dry-run --json
 
-# Read-only WAL-safe state migration & Steward custody verification
+# Read-only WAL-safe state migration & Steward custody verification / tenant rewrap
 pnpm cli migrate --source /path/to/old-state --target /path/to/new-state --json
 pnpm cli custody verify --ledger /path/to/state/ledger --json
+pnpm cli custody rewrap --ledger /path/to/state/ledger --source-tenant <old-tenant> --dry-run --json
 \`\`\`
 
 ---
@@ -139,8 +146,8 @@ pnpm cli custody verify --ledger /path/to/state/ledger --json
 
 Once paired via **Connect Telegram** on \`${baseOrigin}\` (single-use 5-minute \`/link <code>\` command):
 - \`/price <token-or-protocol>\` — Read-only Solana token or DeFiLlama TVL snapshot
-- \`/portfolio [offline-fixture|live-rpc]\` — Read-only Steward wallet balances
-- \`/quote <nl-text>\` — Draft a verified swap review plan and return the browser approval link
+- \`/portfolio [offline-fixture|live-rpc]\` — Read-only Steward wallet balances (paired owner DM)
+- \`/quote <nl-text>\` — Draft a verified swap review plan and return \`${baseOrigin}/?review=<plan_id>\`
 - \`/status <action_id>\` — Check durable ledger settlement status and receipt deltas
 - \`/login\` — Generate a single-use loopback browser sign-in link confirmed with a 6-digit code in Telegram
 `;

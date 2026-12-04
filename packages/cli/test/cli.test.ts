@@ -1,6 +1,6 @@
-// spec/custody/index.md, "Story: Enforce Steward-only custody, isolated secrets, and owner-only policy controls"; spec/ledger/index.md, "Story: Persist signed-before-broadcast Steward swap actions with strict idempotency"; spec/web/index.md, "Story: Unify account, Steward custody, pairing, swap review, and receipts in one workspace"
+// spec/custody/index.md, "Story: Enforce Steward-only custody, isolated secrets, and owner-only policy controls"; spec/ledger/index.md, "Story: Persist signed-before-broadcast Steward swap actions with strict idempotency"; spec/web/index.md, "Story: Unify account, Steward custody, pairing, swap review, and receipts in one workspace"; spec/auth/login.md, "Story: Bind Telegram-confirmed browser login to the local loopback origin"; spec/auth/pairing.md, "Story: Pair chat conversations via short-lived single-use codes"; spec/agent/index.md, "Story: Isolate agent secrets, enforce sender authorization, and require receipts for memory writes"
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import crypto, { createHash } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -8,18 +8,52 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
 import { PGlite } from "@electric-sql/pglite";
-import { DEFAULT_STEWARD_POLICY_CAPS, WRAPPED_SOL_MINT, type MarketResearchHandle, type WalletAddress } from "@open-scouter/core";
+import {
+  createOpenScouterElizaPlugin,
+  createRemoteAgentInvoker,
+  sanitizePairingCommand,
+} from "@open-scouter/agent";
+import {
+  DEFAULT_STEWARD_POLICY_CAPS,
+  USDC_MINT,
+  WRAPPED_SOL_MINT,
+  asPolicyId,
+  parseTelegramConversationId,
+  parseTelegramUserId,
+  type AccountInfoDto,
+  type ActionHistoryResponseDto,
+  type AgentWalletResponseDto,
+  type ChallengeResponseDto,
+  type CustodyPoliciesResponseDto,
+  type CustodyPolicyResponseDto,
+  type FixtureConfigDto,
+  type LoginBeginResponseDto,
+  type LoginExchangeResponseDto,
+  type MarketResearchHandle,
+  type MarketTokenSnapshot,
+  type PairingCodeResponseDto,
+  type PortfolioSnapshot,
+  type ProtocolTvlSnapshot,
+  type SessionCreateResponseDto,
+  type StewardWalletRecord,
+  type SwapActionDto,
+  type SwapPlanReviewDto,
+  type WalletAddress,
+} from "@open-scouter/core";
+import { KeyStore, defaultCustodyContext } from "@open-scouter/custody";
+import { decodeBase64Strict, encodePubkeyAddress, sha256Hex, type FetchLike } from "@open-scouter/solana";
 import { Effect } from "effect";
 import { describe, expect, test } from "vitest";
 import {
   MCP_PROTOCOL_VERSION,
   buildServiceEnvironment,
   commands,
-  createStewardWalletRecord,
   runCli,
   runMarketQuery,
   runMcpStdioLoop,
   runNlQuote,
+  runSupervisor,
+  startComposedStack,
   validateServiceConfigs,
   type CliIo,
   type CliNlQuoteReport,
@@ -32,6 +66,26 @@ import {
 
 const repoRoot = path.resolve(import.meta.dirname, "../../..");
 const mainPath = path.resolve(import.meta.dirname, "../src/main.ts");
+const webDistDir = path.join(repoRoot, "apps", "web", "dist");
+const fixturesDir = path.join(repoRoot, "fixtures");
+
+function createTestStewardWalletRecord(
+  owner: string,
+  password: string,
+  tenantId: string,
+): StewardWalletRecord {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+  const pubkey = publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex");
+  const seedHex = privateKey.export({ format: "der", type: "pkcs8" }).subarray(-32).toString("hex");
+  const salt = crypto.randomBytes(32).toString("hex");
+  const store = new KeyStore(password, salt, "signing-vault");
+  try {
+    const encrypted = store.encrypt(seedHex, defaultCustodyContext(owner, tenantId));
+    return { pubkey, salt, encrypted };
+  } finally {
+    store.destroy();
+  }
+}
 
 function createRecorder(): { readonly io: CliIo; readonly out: () => string; readonly err: () => string } {
   const stdout: string[] = [];
@@ -178,7 +232,7 @@ describe('Open Scouter CLI operational levers (spec/custody/index.md, "Story: En
 
     let browserAuthLiveHandle: DatabaseSync | null = null;
     try {
-      const walletRecord = createStewardWalletRecord(owner, stewardPassword, legacyTenant);
+      const walletRecord = createTestStewardWalletRecord(owner, stewardPassword, legacyTenant);
 
       const appDb = new DatabaseSync(path.join(sourceDir, "ledger/application.sqlite3"));
       appDb.exec(`
@@ -334,6 +388,12 @@ describe('Open Scouter CLI operational levers (spec/custody/index.md, "Story: En
 
       const doctorTarget = await runJson(["doctor", "--state", targetDir]);
       expect(doctorTarget.code).toBe(0);
+
+      const symlinkIntoSource = path.join(tmpRoot, "symlink-target");
+      fs.symlinkSync(path.join(sourceDir, "vision"), symlinkIntoSource);
+      const symlinkEscape = await runJson(["migrate", "--source", sourceDir, "--target", symlinkIntoSource]);
+      expect(symlinkEscape.code).toBe(1);
+      expect(String(symlinkEscape.json.error)).toContain("must not equal, contain, or be nested");
     } finally {
       browserAuthLiveHandle?.close();
       fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -368,7 +428,7 @@ describe('Open Scouter CLI operational levers (spec/custody/index.md, "Story: En
       const envFile = path.join(stateDir, "runtime.env");
       fs.writeFileSync(
         envFile,
-        "export ALLOWED_KEY=safe-value-123\nexport FORBIDDEN_SECRET=never-expose-999\n",
+        "export ALLOWED_KEY=safe-value-123\nexport BASE64_KEY=abc+def/123==\nexport NODE_OPTIONS=--evil\nexport FORBIDDEN_SECRET=never-expose-999\n",
         { mode: 0o600 },
       );
       const builtEnv = buildServiceEnvironment(
@@ -377,13 +437,29 @@ describe('Open Scouter CLI operational levers (spec/custody/index.md, "Story: En
           command: ["node", "-v"],
           cwd: stateDir,
           env_file: envFile,
-          env_keys: ["ALLOWED_KEY"],
+          env_keys: ["ALLOWED_KEY", "BASE64_KEY", "NODE_OPTIONS"],
         },
         { PATH: process.env.PATH, HOME: process.env.HOME, AMBIENT_SECRET: "parent-leak-999" },
       );
       expect(builtEnv.ALLOWED_KEY).toBe("safe-value-123");
+      expect(builtEnv.BASE64_KEY).toBe("abc+def/123==");
+      expect(builtEnv.NODE_OPTIONS).toBeUndefined();
       expect(builtEnv.FORBIDDEN_SECRET).toBeUndefined();
       expect(builtEnv.AMBIENT_SECRET).toBeUndefined();
+
+      const badEnvFile = path.join(stateDir, "public.env");
+      fs.writeFileSync(badEnvFile, "export ALLOWED_KEY=unsafe\n", { mode: 0o644 });
+      fs.chmodSync(badEnvFile, 0o644);
+      expect(() =>
+        buildServiceEnvironment({
+          name: "bad-perm-svc",
+          command: ["node", "-v"],
+          cwd: stateDir,
+          env_file: badEnvFile,
+          env_keys: ["ALLOWED_KEY"],
+        }),
+      ).toThrow(/0600/);
+      fs.rmSync(badEnvFile, { force: true });
 
       const port = await getFreePort();
       const serverScript = path.join(stateDir, "mock-health.mjs");
@@ -447,6 +523,31 @@ process.on("SIGTERM", () => process.exit(0));
       const rehearseRes = await runJson(["rehearse", "--state", stateDir]);
       expect(rehearseRes.code).toBe(0);
       expect(rehearseRes.json.ok).toBe(true);
+
+      const badDirection = await runJson(["rehearse", "--direction", "bogus"]);
+      expect(badDirection.code).toBe(2);
+
+      const badSpawnDir = path.join(tmpRoot, "bad-spawn");
+      fs.mkdirSync(badSpawnDir, { mode: 0o700 });
+      fs.chmodSync(badSpawnDir, 0o700);
+      fs.writeFileSync(
+        path.join(badSpawnDir, "services.json"),
+        JSON.stringify([
+          {
+            name: "missing-bin",
+            command: ["/nonexistent/open-scouter-binary-does-not-exist"],
+            cwd: badSpawnDir,
+          },
+        ]),
+        { mode: 0o600 },
+      );
+      const missingSnap = await runSupervisor({
+        stateDir: badSpawnDir,
+        once: true,
+        pollMs: 50,
+      });
+      expect(missingSnap.services["missing-bin"]?.ready).toBe(false);
+      expect(fs.existsSync(path.join(badSpawnDir, "supervisor.lock"))).toBe(false);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
@@ -455,6 +556,10 @@ process.on("SIGTERM", () => process.exit(0));
   test('market command queries offline and live-mocked token, protocol TVL, and portfolio with port injection and zero secret leakage (spec/solana/index.md, "Story: Qualify only verified Jupiter route_v2 Orca Whirlpool swaps")', async () => {
     const missingTarget = await runJson(["market"]);
     expect(missingTarget.code).toBe(2);
+
+    const protoLookup = await runJson(["market", "--protocol", "constructor", "--offline"]);
+    expect(protoLookup.code).toBe(1);
+    expect(String(protoLookup.json.error)).toContain("not in the offline catalog");
 
     const birdeyeSecret = "birdeye-secret-api-key-never-leak-999";
     const offlineRes = await runJson(
@@ -740,23 +845,32 @@ process.on("SIGTERM", () => process.exit(0));
     const ownerWallet = "BLjtCRN7w2x6y3A8f8T7gH5qU1vN4kP9mR6sW2xZ1APy";
     const db = new DatabaseSync(path.join(ledgerDir, "application.sqlite3"));
     db.exec(`
-      CREATE TABLE custody_policies(
+      CREATE TABLE steward_policies(
         owner TEXT PRIMARY KEY,
-        policy_version TEXT NOT NULL,
+        policy_version INTEGER NOT NULL,
+        status TEXT NOT NULL,
         caps TEXT NOT NULL,
         rules TEXT NOT NULL,
-        updated_at INTEGER NOT NULL
+        daily_spent TEXT NOT NULL,
+        weekly_spent TEXT NOT NULL,
+        daily_window_day TEXT NOT NULL,
+        weekly_window_key TEXT NOT NULL,
+        updated_at TEXT NOT NULL
       );
     `);
-    const customCaps = { ...DEFAULT_STEWARD_POLICY_CAPS, maxSlippageBps: 35, dailyCapLamports: "500000000" };
+    const customCaps = { ...DEFAULT_STEWARD_POLICY_CAPS, maxSlippageBps: 35, dailyCapLamports: "500000000", frozen: true };
     db.prepare(
-      "INSERT INTO custody_policies(owner, policy_version, caps, rules, updated_at) VALUES (?, ?, ?, ?, ?)",
-    ).run(ownerWallet, "v-mcp-test-2", JSON.stringify(customCaps), "[]", 1_765_000_000);
+      `INSERT INTO steward_policies(
+        owner, policy_version, status, caps, rules,
+        daily_spent, weekly_spent, daily_window_day, weekly_window_key, updated_at
+      ) VALUES (?, ?, ?, ?, ?, '0', '0', '2026-12-01', '2026-W49', '2026-12-01T00:00:00.000Z')`,
+    ).run(ownerWallet, 2, "frozen", JSON.stringify(customCaps), "[]");
     db.close();
 
     const stewardSecret = "steward-password-never-leak-mcp-999";
     const bridgeSecret = "bridge-key-never-leak-mcp-888";
     const birdeyeSecret = "birdeye-key-never-leak-mcp-777";
+    const rpcApiKeySecret = "rpc-secret-api-key-never-leak-666";
     const responses: JsonRpcResponse[] = [];
     const lines = [
       JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: MCP_PROTOCOL_VERSION } }),
@@ -826,6 +940,13 @@ process.on("SIGTERM", () => process.exit(0));
           arguments: { text: "swap 10 USDC to JUP max 25 bps", mode: "live-quote" },
         },
       }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 14,
+        method: "tools/call",
+        params: { name: "open_scouter_status", arguments: { stateDir: "/etc" } },
+      }),
+      "x".repeat(270_000),
     ];
 
     try {
@@ -837,6 +958,7 @@ process.on("SIGTERM", () => process.exit(0));
         runtime: {
           rootDir: repoRoot,
           cwd: repoRoot,
+          defaultStateDir: stateDir,
           defaultOffline: true,
           fetchFn: (input) => {
             const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
@@ -860,16 +982,18 @@ process.on("SIGTERM", () => process.exit(0));
             OPEN_SCOUTER_STEWARD_PASSWORD: stewardSecret,
             OPEN_SCOUTER_BRIDGE_KEY: bridgeSecret,
             BIRDEYE_API_KEY: birdeyeSecret,
+            OPEN_SCOUTER_SOLANA_RPC_URL: `https://rpc.example.com/?api-key=${rpcApiKeySecret}`,
           },
         },
       });
-      expect(loopResult.requestsHandled).toBe(13);
-      expect(responses).toHaveLength(13);
+      expect(loopResult.requestsHandled).toBe(15);
+      expect(responses).toHaveLength(15);
 
       const serializedAll = JSON.stringify(responses);
       expect(serializedAll).not.toContain(stewardSecret);
       expect(serializedAll).not.toContain(bridgeSecret);
       expect(serializedAll).not.toContain(birdeyeSecret);
+      expect(serializedAll).not.toContain(rpcApiKeySecret);
 
       const byId = new Map(responses.map((res) => [res.id, res]));
       const initResult = byId.get(1)?.result as { readonly protocolVersion: string; readonly serverInfo: { readonly name: string } };
@@ -909,14 +1033,17 @@ process.on("SIGTERM", () => process.exit(0));
       const policyResult = (byId.get(10)?.result as {
         readonly structuredContent: {
           readonly source: string;
+          readonly status: string;
           readonly policyVersion: string;
           readonly mutatingAllowed: boolean;
-          readonly caps: { readonly maxSlippageBps: number };
+          readonly caps: { readonly maxSlippageBps: number; readonly frozen: boolean };
         };
       }).structuredContent;
       expect(policyResult.source).toBe("sqlite");
-      expect(policyResult.policyVersion).toBe("v-mcp-test-2");
+      expect(policyResult.status).toBe("frozen");
+      expect(policyResult.policyVersion).toBe("2");
       expect(policyResult.caps.maxSlippageBps).toBe(35);
+      expect(policyResult.caps.frozen).toBe(true);
       expect(policyResult.mutatingAllowed).toBe(false);
 
       expect(byId.get(11)?.error?.code).toBe(-32602);
@@ -930,8 +1057,747 @@ process.on("SIGTERM", () => process.exit(0));
       expect(liveJupQuote.quotePreview?.verificationTier).toBe("general-jupiter-sim");
       expect(liveJupQuote.quotePreview?.venue).toBe("jupiter-v2-general");
       expect(liveJupQuote.quotePreview?.minimumOutputAtomic).toBe("19950000");
+
+      const escapeResult = byId.get(14)?.result as { readonly isError?: boolean; readonly content?: readonly { readonly text: string }[] };
+      expect(escapeResult?.isError).toBe(true);
+      expect(escapeResult?.content?.[0]?.text).toContain("configured --state directory");
+
+      expect(byId.get(null)?.error?.code).toBe(-32600);
+      expect(byId.get(null)?.error?.message).toContain("256 KiB");
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+});
+
+interface OwnerIdentity {
+  readonly wallet: string;
+  readonly signMessageBase64: (message: string) => string;
+}
+
+function generateOwnerIdentity(): OwnerIdentity {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+  const rawPub = new Uint8Array(publicKey.export({ format: "der", type: "spki" }).subarray(-32));
+  const wallet = encodePubkeyAddress(rawPub);
+  return {
+    wallet,
+    signMessageBase64: (message: string) =>
+      Buffer.from(crypto.sign(null, Buffer.from(message, "utf8"), privateKey)).toString("base64"),
+  };
+}
+
+async function apiJson<T>(
+  origin: string,
+  pathname: string,
+  options: {
+    readonly method?: "GET" | "POST" | "PUT";
+    readonly body?: unknown;
+    readonly bearer?: string;
+  } = {},
+): Promise<{ readonly status: number; readonly text: string; readonly json: T }> {
+  const method = options.method ?? (options.body !== undefined ? "POST" : "GET");
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+  };
+  if (method === "POST" || method === "PUT") {
+    headers.Origin = origin;
+  }
+  if (options.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+  if (options.bearer) {
+    headers.Authorization = `Bearer ${options.bearer}`;
+  }
+  const response = await fetch(`${origin}${pathname}`, {
+    method,
+    headers,
+    body: options.body === undefined ? undefined : JSON.stringify(options.body),
+    signal: AbortSignal.timeout(15_000),
+  });
+  const text = await response.text();
+  return {
+    status: response.status,
+    text,
+    json: JSON.parse(text) as T,
+  };
+}
+
+async function loginOwnerSession(origin: string, owner: OwnerIdentity): Promise<string> {
+  const challengeRes = await apiJson<ChallengeResponseDto>(origin, "/v1/challenges", {
+    method: "POST",
+    body: { wallet: owner.wallet },
+  });
+  expect(challengeRes.status).toBe(201);
+  const signature = owner.signMessageBase64(challengeRes.json.message);
+  const sessionRes = await apiJson<SessionCreateResponseDto>(origin, "/v1/sessions", {
+    method: "POST",
+    body: { nonce: challengeRes.json.nonce, signature },
+  });
+  expect(sessionRes.status).toBe(201);
+  expect(sessionRes.json.wallet).toBe(owner.wallet);
+  return sessionRes.json.session_token;
+}
+
+describe('Open Scouter composed full-stack loopback journey (spec/ledger/index.md, "Story: Persist signed-before-broadcast Steward swap actions with strict idempotency")', () => {
+  test(
+    'runs Steward provisioning, Waifu owner-only policy, Telegram /link + /login + /quote, Agent bridge/plugin endpoints, MCP steward_policies read, Steward browser approval, real LiteSVM settlement, restart replay, and zero secret leakage (spec/custody/index.md, "Story: Enforce Steward-only custody, isolated secrets, and owner-only policy controls")',
+    async () => {
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "open-scouter-e2e-"));
+      const stateDir = path.join(tmpRoot, "state");
+      fs.mkdirSync(stateDir, { mode: 0o700 });
+      fs.chmodSync(stateDir, 0o700);
+
+      const stewardPassword = "e2e-steward-vault-passphrase-2026-secret-xyz";
+      const bridgeKey = "e2e-bridge-key-0123456789abcdef0123456789abcdef";
+      const birdeyeSecret = "e2e-birdeye-secret-key-never-leak-9999";
+      const browserSecret = crypto.randomBytes(32).toString("base64url");
+      const owner = generateOwnerIdentity();
+      const telegramId = parseTelegramUserId("424242")!;
+      const capturedApprovals: { readonly telegramId: string; readonly code: string; readonly approvalToken: string }[] = [];
+      const observedPayloads: string[] = [];
+
+      const mockExternalFetch: FetchLike = (input) => {
+        const url = typeof input === "string" ? input : input.href;
+        if (url.includes("dexscreener.com")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                pairs: [
+                  {
+                    chainId: "solana",
+                    dexId: "orca",
+                    pairAddress: "pool-e2e-sol-usdc",
+                    baseToken: { address: WRAPPED_SOL_MINT, symbol: "SOL", name: "Wrapped SOL" },
+                    priceUsd: "92.50",
+                    priceChange: { h24: 3.2 },
+                    volume: { h24: 2_900_000_000 },
+                    liquidity: { usd: 420_000_000 },
+                    fdv: 53_000_000_000,
+                  },
+                ],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            ),
+          );
+        }
+        if (url.includes("birdeye.so")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                success: true,
+                data: { price: 92.65, priceChange24hPercent: 3.3, v24hUSD: 3_000_000_000, liquidity: 425_000_000, mc: 53_200_000_000 },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            ),
+          );
+        }
+        if (url.includes("llama.fi")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                name: "Jupiter",
+                tvl: [{ totalLiquidityUSD: 1_910_000_000 }],
+                change_1d: 2.75,
+                chains: ["Solana"],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            ),
+          );
+        }
+        if (url.includes("jup.ag")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                inputMint: WRAPPED_SOL_MINT,
+                outputMint: USDC_MINT,
+                inAmount: "100000000",
+                outAmount: "9265000",
+                otherAmountThreshold: "9218675",
+                slippageBps: 50,
+                swapMode: "ExactIn",
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            ),
+          );
+        }
+        return Promise.resolve(new Response("Not Found", { status: 404 }));
+      };
+
+      let stack = await startComposedStack({
+        stateDir,
+        port: 0,
+        direction: "sol-to-usdc",
+        fixturesDir,
+        webDir: webDistDir,
+        stewardPassword,
+        bridgeKey,
+        birdeyeApiKey: birdeyeSecret,
+        fetchImpl: mockExternalFetch,
+        sendLoginApproval: (tgId, code, approvalToken) => {
+          capturedApprovals.push({ telegramId: tgId, code, approvalToken });
+        },
+      });
+
+      let walletSessionToken: string;
+      let pairingCode: string;
+      let loginLinkToken: string;
+      let accountToken: string;
+      let stewardSigner: string;
+      let finalizedActionId: string;
+      let finalizedSignature: string;
+
+      try {
+        expect(stack.origin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+        expect(fs.existsSync(path.join(stateDir, "auth", "browser-auth.sqlite"))).toBe(true);
+
+        if (fs.existsSync(path.join(webDistDir, "index.html"))) {
+          const webRes = await fetch(`${stack.origin}/`, { signal: AbortSignal.timeout(5_000) });
+          expect(webRes.status).toBe(200);
+          expect(webRes.headers.get("content-type")).toContain("text/html");
+          expect(webRes.headers.get("x-frame-options")).toBe("DENY");
+          const html = await webRes.text();
+          expect(html).toContain("<div id=\"root\">");
+        }
+
+        const fixtureRes = await apiJson<FixtureConfigDto>(stack.origin, "/v1/fixture");
+        expect(fixtureRes.status).toBe(200);
+        expect(fixtureRes.json.custody).toBe("steward");
+        expect(fixtureRes.json.direction).toBe("sol-to-usdc");
+        observedPayloads.push(fixtureRes.text);
+
+        const skillRes = await fetch(`${stack.origin}/SKILL.md`, { signal: AbortSignal.timeout(5_000) });
+        expect(skillRes.status).toBe(200);
+        expect(skillRes.headers.get("content-type")).toContain("text/markdown");
+        const skillText = await skillRes.text();
+        expect(skillText).toContain("name: open-scouter");
+        expect(skillText).toContain(stack.origin);
+        expect(skillText).toContain("Hard Steward Security Airgap Rules");
+        observedPayloads.push(skillText);
+
+        walletSessionToken = await loginOwnerSession(stack.origin, owner);
+
+        const walletRes = await apiJson<AgentWalletResponseDto>(stack.origin, "/v1/agent-wallet", {
+          method: "POST",
+          body: {},
+          bearer: walletSessionToken,
+        });
+        expect(walletRes.status).toBe(200);
+        expect(walletRes.json.custody).toBe("steward");
+        expect(walletRes.json.owner).toBe(owner.wallet);
+        expect(walletRes.json.status).toBe("provisioned");
+        expect(walletRes.json.created).toBe(true);
+        stewardSigner = walletRes.json.signer;
+        observedPayloads.push(walletRes.text);
+
+        const initialPolicy = await apiJson<CustodyPolicyResponseDto>(stack.origin, "/v1/custody/policy", {
+          method: "GET",
+          bearer: walletSessionToken,
+        });
+        expect(initialPolicy.status).toBe(200);
+        expect(initialPolicy.json.custody).toBe("steward");
+        expect(initialPolicy.json.signer).toBe(stewardSigner);
+
+        const updatedCaps = {
+          ...DEFAULT_STEWARD_POLICY_CAPS,
+          dailyCapLamports: "2500000000",
+          perOrderCapLamports: "500000000",
+          maxSlippageBps: 100,
+        };
+        const policyPut = await apiJson<CustodyPolicyResponseDto>(stack.origin, "/v1/custody/policy", {
+          method: "PUT",
+          body: { caps: updatedCaps },
+          bearer: walletSessionToken,
+        });
+        expect(policyPut.status).toBe(200);
+        expect(policyPut.json.caps.dailyCapLamports).toBe("2500000000");
+        expect(policyPut.json.caps.perOrderCapLamports).toBe("500000000");
+        expect(policyPut.json.recent_events.some((ev) => ev.kind === "policy.updated")).toBe(true);
+        observedPayloads.push(policyPut.text);
+
+        const invalidRulesPut = await apiJson<Record<string, unknown>>(stack.origin, "/v1/custody/policies", {
+          method: "PUT",
+          body: {
+            rules: [
+              {
+                id: asPolicyId("rule-bad-spend-cap"),
+                type: "spending-limit",
+                enabled: true,
+                requiresManualApproval: false,
+                config: { dailyCapLamports: "2500000000" },
+              },
+            ],
+          },
+          bearer: walletSessionToken,
+        });
+        expect(invalidRulesPut.status).toBe(422);
+
+        const rulesPut = await apiJson<CustodyPoliciesResponseDto>(stack.origin, "/v1/custody/policies", {
+          method: "PUT",
+          body: {
+            rules: [
+              {
+                id: asPolicyId("rule-spend-cap"),
+                type: "spending-limit",
+                enabled: true,
+                requiresManualApproval: false,
+                config: { maxPerDay: "2500000000" },
+              },
+            ],
+          },
+          bearer: walletSessionToken,
+        });
+        expect(rulesPut.status).toBe(200);
+        expect(rulesPut.json.rules).toHaveLength(1);
+        observedPayloads.push(rulesPut.text);
+
+        const bridgePolicyGet = await apiJson<Record<string, unknown>>(stack.origin, "/v1/custody/policy", {
+          method: "GET",
+          bearer: bridgeKey,
+        });
+        expect(bridgePolicyGet.status).toBe(401);
+        const bridgePolicyPut = await apiJson<Record<string, unknown>>(stack.origin, "/v1/custody/policy", {
+          method: "PUT",
+          body: { caps: updatedCaps },
+          bearer: bridgeKey,
+        });
+        expect(bridgePolicyPut.status).toBe(401);
+        const bridgeRulesPut = await apiJson<Record<string, unknown>>(stack.origin, "/v1/custody/policies", {
+          method: "PUT",
+          body: { rules: [] },
+          bearer: bridgeKey,
+        });
+        expect(bridgeRulesPut.status).toBe(401);
+
+        const pairCodeRes = await apiJson<PairingCodeResponseDto>(stack.origin, "/v1/pairing-codes", {
+          method: "POST",
+          body: { channel: "telegram" },
+          bearer: walletSessionToken,
+        });
+        expect(pairCodeRes.status).toBe(201);
+        const pairingCommand = pairCodeRes.json.command;
+
+        const sanitized = sanitizePairingCommand(pairingCommand);
+        expect(sanitized.isPairingCmd).toBe(true);
+        expect(sanitized.sanitizedText).toBe("/start");
+        expect(sanitized.code).toBeTruthy();
+        pairingCode = sanitized.code ?? "";
+        expect(sanitized.sanitizedText).not.toContain(pairingCode);
+
+        const linkReply = await stack.bridgeClient.sendBridgeEvent({
+          channel: "telegram",
+          conversation: "90001:424242",
+          eventId: "1001",
+          text: pairingCommand,
+        });
+        expect(linkReply.text).toContain("Paired");
+
+        const bridgePolicy = await stack.bridgeClient.readPolicySummary({
+          channel: "telegram",
+          conversation: "90001:424242",
+        });
+        expect(bridgePolicy.caps.dailyCapLamports).toBe("2500000000");
+
+        const bridgePortfolio = await stack.bridgeClient.getPortfolioSnapshot({
+          channel: "telegram",
+          conversation: "90001:424242",
+          mode: "offline-fixture",
+        });
+        expect(bridgePortfolio.wallet).toBe(stewardSigner);
+
+        const remotePlugin = createOpenScouterElizaPlugin({
+          invoker: createRemoteAgentInvoker({
+            origin: stack.origin,
+            bridgeKey,
+            defaultConversation: parseTelegramConversationId("90001:424242")!,
+          }),
+          ownerEntityIds: ["entity-e2e-owner"],
+          knownRooms: new Map([["room-e2e-dm", "dm"]]),
+          knownSecrets: [bridgeKey],
+        });
+        const remotePolicyAction = remotePlugin.actions.find((a) => a.name === "OPEN_SCOUTER_POLICY_READ")!;
+        const remotePolicyRes = await remotePolicyAction.handler(
+          { agentId: "e2e-agent" },
+          { entityId: "entity-e2e-owner", roomId: "room-e2e-dm", content: { text: "show policy" } },
+        );
+        expect(remotePolicyRes.success).toBe(true);
+        expect(remotePolicyRes.text).toContain("2500000000");
+
+        const loginUrl = await Effect.runPromise(
+          stack.auth.issueTelegramLoginLink(telegramId, "2001", "Owner", "owner_tg"),
+        );
+        expect(loginUrl).toBeTruthy();
+        loginLinkToken = (loginUrl ?? "").split("#")[1] ?? "";
+        expect(loginLinkToken.length).toBe(43);
+
+        const loginBegin = await apiJson<LoginBeginResponseDto>(stack.origin, "/api/login/begin", {
+          method: "POST",
+          body: { linkToken: loginLinkToken, browserSecret },
+        });
+        expect(loginBegin.status).toBe(200);
+        expect(loginBegin.json.code).toMatch(/^\d{6}$/);
+        expect(capturedApprovals).toHaveLength(1);
+        expect(capturedApprovals[0]?.code).toBe(loginBegin.json.code);
+
+        const pendingExchange = await apiJson<LoginExchangeResponseDto>(stack.origin, "/api/login/exchange", {
+          method: "POST",
+          body: { browserSecret },
+        });
+        expect(pendingExchange.status).toBe(202);
+        expect("pending" in pendingExchange.json && pendingExchange.json.pending).toBe(true);
+
+        const confirmed = await Effect.runPromise(
+          stack.auth.confirmTelegramLogin(telegramId, capturedApprovals[0].approvalToken, true),
+        );
+        expect(confirmed).toBe(true);
+
+        const completeExchange = await apiJson<LoginExchangeResponseDto>(stack.origin, "/api/login/exchange", {
+          method: "POST",
+          body: { browserSecret },
+        });
+        expect(completeExchange.status).toBe(200);
+        expect("token" in completeExchange.json).toBe(true);
+        accountToken = "token" in completeExchange.json ? completeExchange.json.token : "";
+
+        const accountRes = await apiJson<AccountInfoDto>(stack.origin, "/api/account", {
+          method: "GET",
+          bearer: accountToken,
+        });
+        expect(accountRes.status).toBe(200);
+        expect(accountRes.json.telegramId).toBe("424242");
+        expect(accountRes.json.mode).toBe("free-local");
+        expect(accountRes.json.fundingEnabled).toBe(false);
+        observedPayloads.push(accountRes.text);
+
+        const logoutRes = await apiJson<{ readonly ok: boolean }>(stack.origin, "/api/logout", {
+          method: "POST",
+          body: {},
+          bearer: accountToken,
+        });
+        expect(logoutRes.status).toBe(200);
+        expect(logoutRes.json.ok).toBe(true);
+
+        const afterLogout = await apiJson<Record<string, unknown>>(stack.origin, "/api/account", {
+          method: "GET",
+          bearer: accountToken,
+        });
+        expect(afterLogout.status).toBe(401);
+
+        const quoteReply = await stack.bridgeClient.sendBridgeEvent({
+          channel: "telegram",
+          conversation: "90001:424242",
+          eventId: "1002",
+          text: "/quote",
+        });
+        expect(quoteReply.plan_id).toBeTruthy();
+        const planId = quoteReply.plan_id!;
+
+        const pendingViaBridge = await stack.bridgeClient.listPendingApprovals({
+          channel: "telegram",
+          conversation: "90001:424242",
+        });
+        expect(pendingViaBridge.some((item) => item.planId === planId && item.reviewUrl.includes(`/?review=${planId}`))).toBe(true);
+
+        const bridgeApproveAttempt = await apiJson<Record<string, unknown>>(
+          stack.origin,
+          `/v1/swap-plans/${planId}/approve`,
+          {
+            method: "POST",
+            body: { idempotency_key: "bridge-attempt", message_sha256: "0".repeat(64) },
+            bearer: bridgeKey,
+          },
+        );
+        expect(bridgeApproveAttempt.status).toBe(401);
+
+        const planRes = await apiJson<SwapPlanReviewDto>(stack.origin, `/v1/swap-plans/${planId}`, {
+          method: "GET",
+          bearer: walletSessionToken,
+        });
+        expect(planRes.status).toBe(200);
+        expect(planRes.json.custody).toBe("steward");
+        expect(planRes.json.signer).toBe(stewardSigner);
+        const computedDigest = sha256Hex(decodeBase64Strict(planRes.json.message_bytes));
+        expect(computedDigest).toBe(planRes.json.message_sha256);
+        observedPayloads.push(planRes.text);
+
+        const approveRes = await apiJson<SwapActionDto>(
+          stack.origin,
+          `/v1/swap-plans/${planId}/approve`,
+          {
+            method: "POST",
+            body: {
+              idempotency_key: "e2e-approve-001",
+              message_sha256: computedDigest,
+            },
+            bearer: walletSessionToken,
+          },
+        );
+        expect(approveRes.status).toBe(202);
+        expect(approveRes.json.state).toBe("finalized");
+        expect(approveRes.json.receipt).not.toBeNull();
+        expect(approveRes.json.receipt?.execution_result).toBe("success");
+        expect(BigInt(approveRes.json.receipt?.wallet_usdc_delta ?? "0")).toBeGreaterThanOrEqual(
+          BigInt(planRes.json.minimum_output),
+        );
+        expect(BigInt(approveRes.json.receipt?.wallet_sol_delta ?? "0")).toBeLessThan(0n);
+        finalizedActionId = approveRes.json.action_id;
+        finalizedSignature = approveRes.json.signature;
+        observedPayloads.push(approveRes.text);
+
+        const historyRes = await apiJson<ActionHistoryResponseDto>(stack.origin, "/v1/actions", {
+          method: "GET",
+          bearer: walletSessionToken,
+        });
+        expect(historyRes.status).toBe(200);
+        expect(historyRes.json.actions).toHaveLength(1);
+        expect(historyRes.json.actions[0]?.action_id).toBe(finalizedActionId);
+        observedPayloads.push(historyRes.text);
+
+        const marketTokenRes = await apiJson<MarketTokenSnapshot>(
+          stack.origin,
+          "/v1/market/token?query=SOL",
+          { method: "GET", bearer: bridgeKey },
+        );
+        expect(marketTokenRes.status).toBe(200);
+        expect(marketTokenRes.json.symbol).toBe("SOL");
+        expect(marketTokenRes.json.priceUsd).toBeGreaterThan(0);
+        observedPayloads.push(marketTokenRes.text);
+
+        const marketProtocolRes = await apiJson<ProtocolTvlSnapshot>(
+          stack.origin,
+          "/v1/market/protocol?slug=jupiter",
+          { method: "GET", bearer: bridgeKey },
+        );
+        expect(marketProtocolRes.status).toBe(200);
+        expect(marketProtocolRes.json.slug).toBe("jupiter");
+        expect(marketProtocolRes.json.tvlUsd).toBe(1_910_000_000);
+        observedPayloads.push(marketProtocolRes.text);
+
+        const portfolioRes = await apiJson<PortfolioSnapshot>(
+          stack.origin,
+          "/v1/portfolio?mode=offline-fixture",
+          { method: "GET", bearer: walletSessionToken },
+        );
+        expect(portfolioRes.status).toBe(200);
+        expect(portfolioRes.json.wallet).toBe(stewardSigner);
+        expect(portfolioRes.json.mode).toBe("offline-fixture");
+        observedPayloads.push(portfolioRes.text);
+
+        const nlClarifyRes = await stack.bridgeClient.createNlSwapPlan({
+          text: ".1",
+          channel: "telegram",
+          conversation: "90001:424242",
+        });
+        expect(nlClarifyRes.parse.status).toBe("clarify");
+
+        const nlRejectedRes = await stack.bridgeClient.createNlSwapPlan({
+          text: "swap 0.1 SOL to USDC max 900 bps",
+          channel: "telegram",
+          conversation: "90001:424242",
+        });
+        expect(nlRejectedRes.parse.status).toBe("rejected");
+
+        const nlLiveQuoteRes = await stack.bridgeClient.createNlSwapPlan({
+          text: "swap 0.1 SOL to USDC max 50 bps",
+          mode: "live-quote",
+          channel: "telegram",
+          conversation: "90001:424242",
+        });
+        expect(nlLiveQuoteRes.parse.status).toBe("ready");
+        expect(nlLiveQuoteRes.liveQuote?.mainnetSendEnabled).toBe(false);
+
+        const nlFixturePlanRes = await stack.bridgeClient.createNlSwapPlan({
+          text: "swap 0.1 SOL to USDC max 50 bps",
+          mode: "offline-fixture",
+          channel: "telegram",
+          conversation: "90001:424242",
+        });
+        expect(nlFixturePlanRes.parse.status).toBe("ready");
+        expect(nlFixturePlanRes.plan?.custody).toBe("steward");
+
+        const nlApproveRes = await apiJson<SwapActionDto>(
+          stack.origin,
+          `/v1/swap-plans/${nlFixturePlanRes.plan!.plan_id}/approve`,
+          {
+            method: "POST",
+            body: {
+              idempotency_key: "e2e-nl-approve-001",
+              message_sha256: nlFixturePlanRes.plan!.message_sha256,
+            },
+            bearer: walletSessionToken,
+          },
+        );
+        expect(nlApproveRes.status).toBe(202);
+        expect(nlApproveRes.json.state).toBe("finalized");
+        expect(nlApproveRes.json.receipt?.execution_result).toBe("success");
+        observedPayloads.push(nlApproveRes.text);
+
+        const freezePut = await apiJson<CustodyPolicyResponseDto>(stack.origin, "/v1/custody/policy", {
+          method: "PUT",
+          body: { caps: { ...updatedCaps, frozen: true } },
+          bearer: walletSessionToken,
+        });
+        expect(freezePut.status).toBe(200);
+        expect(freezePut.json.caps.frozen).toBe(true);
+
+        const mcpPolicyResponses: JsonRpcResponse[] = [];
+        await runMcpStdioLoop({
+          input: Readable.from([
+            `${JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: { name: "open_scouter_policy_read", arguments: { owner: owner.wallet } },
+            })}\n`,
+          ]),
+          writeOut: (chunk) => {
+            mcpPolicyResponses.push(JSON.parse(chunk) as JsonRpcResponse);
+          },
+          runtime: {
+            rootDir: repoRoot,
+            cwd: repoRoot,
+            defaultStateDir: stateDir,
+            env: { OPEN_SCOUTER_STEWARD_PASSWORD: stewardPassword, OPEN_SCOUTER_BRIDGE_KEY: bridgeKey },
+          },
+        });
+        const liveMcpPolicy = (
+          mcpPolicyResponses[0]?.result as {
+            readonly structuredContent: {
+              readonly source: string;
+              readonly status: string;
+              readonly caps: { readonly frozen: boolean; readonly dailyCapLamports: string };
+            };
+          }
+        ).structuredContent;
+        expect(liveMcpPolicy.source).toBe("sqlite");
+        expect(liveMcpPolicy.status).toBe("frozen");
+        expect(liveMcpPolicy.caps.frozen).toBe(true);
+        expect(liveMcpPolicy.caps.dailyCapLamports).toBe("2500000000");
+
+        const secondQuote = await stack.bridgeClient.sendBridgeEvent({
+          channel: "telegram",
+          conversation: "90001:424242",
+          eventId: "1003",
+          text: "/quote",
+        });
+        expect(secondQuote.plan_id).toBeTruthy();
+        const frozenPlan = await apiJson<SwapPlanReviewDto>(
+          stack.origin,
+          `/v1/swap-plans/${secondQuote.plan_id!}`,
+          { method: "GET", bearer: walletSessionToken },
+        );
+        const frozenApprove = await apiJson<Record<string, unknown>>(
+          stack.origin,
+          `/v1/swap-plans/${secondQuote.plan_id!}/approve`,
+          {
+            method: "POST",
+            body: {
+              idempotency_key: "e2e-approve-frozen",
+              message_sha256: frozenPlan.json.message_sha256,
+            },
+            bearer: walletSessionToken,
+          },
+        );
+        expect(frozenApprove.status).toBe(403);
+        observedPayloads.push(frozenApprove.text);
+
+        const unfreezePut = await apiJson<CustodyPolicyResponseDto>(stack.origin, "/v1/custody/policy", {
+          method: "PUT",
+          body: { caps: { ...updatedCaps, frozen: false } },
+          bearer: walletSessionToken,
+        });
+        expect(unfreezePut.status).toBe(200);
+        expect(unfreezePut.json.recent_events.some((ev) => ev.kind === "policy.denied")).toBe(true);
+        observedPayloads.push(unfreezePut.text);
+
+        await stack.close();
+
+        stack = await startComposedStack({
+          stateDir,
+          port: 0,
+          direction: "sol-to-usdc",
+          fixturesDir,
+          webDir: webDistDir,
+          stewardPassword,
+          bridgeKey,
+        });
+
+        const replayedSession = await loginOwnerSession(stack.origin, owner);
+        const replayedWallet = await apiJson<AgentWalletResponseDto>(stack.origin, "/v1/agent-wallet", {
+          method: "GET",
+          bearer: replayedSession,
+        });
+        expect(replayedWallet.status).toBe(200);
+        expect(replayedWallet.json.signer).toBe(stewardSigner);
+
+        const replayedAction = await apiJson<SwapActionDto>(
+          stack.origin,
+          `/v1/actions/${finalizedActionId}`,
+          { method: "GET", bearer: replayedSession },
+        );
+        expect(replayedAction.status).toBe(200);
+        expect(replayedAction.json.state).toBe("finalized");
+        expect(replayedAction.json.signature).toBe(finalizedSignature);
+        expect(replayedAction.json.receipt?.execution_result).toBe("success");
+        observedPayloads.push(replayedAction.text);
+
+        const replayedPolicy = await apiJson<CustodyPolicyResponseDto>(stack.origin, "/v1/custody/policy", {
+          method: "GET",
+          bearer: replayedSession,
+        });
+        expect(replayedPolicy.status).toBe(200);
+        expect(replayedPolicy.json.caps.dailyCapLamports).toBe("2500000000");
+        observedPayloads.push(replayedPolicy.text);
+
+        await stack.close();
+
+        const stdout: string[] = [];
+        const io: CliIo = {
+          writeOut: (t) => stdout.push(t),
+          writeErr: () => undefined,
+        };
+        const serveOnceCode = await runCli({
+          argv: ["serve", "--state", stateDir, "--once", "--json"],
+          commands,
+          rootDir: repoRoot,
+          cwd: repoRoot,
+          io,
+          env: {
+            ...process.env,
+            OPEN_SCOUTER_STEWARD_PASSWORD: stewardPassword,
+            OPEN_SCOUTER_BRIDGE_KEY: bridgeKey,
+          },
+        });
+        expect(serveOnceCode).toBe(0);
+        const serveOnceRaw = stdout.join("");
+        observedPayloads.push(serveOnceRaw);
+        const serveOnceJson = JSON.parse(serveOnceRaw) as {
+          readonly ok: boolean;
+          readonly data: { readonly custody: string; readonly launchAgent: boolean };
+        };
+        expect(serveOnceJson.ok).toBe(true);
+        expect(serveOnceJson.data.custody).toBe("steward");
+        expect(serveOnceJson.data.launchAgent).toBe(false);
+
+        const forbiddenSecrets = [
+          stewardPassword,
+          bridgeKey,
+          birdeyeSecret,
+          pairingCode,
+          walletSessionToken,
+          loginLinkToken,
+          accountToken,
+          browserSecret,
+        ];
+        for (const payload of observedPayloads) {
+          for (const secret of forbiddenSecrets) {
+            expect(payload).not.toContain(secret);
+          }
+        }
+      } finally {
+        await stack.close().catch(() => undefined);
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
 });

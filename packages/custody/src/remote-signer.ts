@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import {
   asAgentId,
   asTenantId,
+  parseWalletAddress,
   type AgentId,
   type GovernedSolanaSigningGrant,
   type MessageDigest,
@@ -12,7 +13,17 @@ import {
   type StewardWalletSummary,
   type WalletAddress,
 } from "@open-scouter/core"
+import {
+  isStewardPolicyType,
+  parseStewardPolicyCaps,
+  parseStewardPolicyRules,
+  validateStewardPolicyCaps,
+  validateStewardPolicyRules,
+} from "./policy-engine.ts"
 import { normalizedSolanaMessageDigest, sha256BytesHex, verifyGrantMatchesMessage } from "./solana-grant.ts"
+
+const DEFAULT_REMOTE_TIMEOUT_MS = 15_000
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"])
 
 export type StewardSignerErrorKind = "policy_rejected" | "pending_approval" | "auth" | "api"
 
@@ -48,7 +59,31 @@ export interface RemoteStewardConfig {
   readonly tenantId: string
   readonly apiKey?: string
   readonly bearerToken?: string
+  readonly timeoutMs?: number
   readonly fetch?: FetchLike
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+function normalizeRemoteBaseUrl(rawUrl: string): string {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    throw new Error("Remote Steward baseUrl must be a valid URL")
+  }
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    throw new Error("Remote Steward baseUrl must not include embedded credentials")
+  }
+  if (parsed.protocol === "https:") {
+    return rawUrl.replace(/\/+$/, "")
+  }
+  if (parsed.protocol === "http:" && LOOPBACK_HOSTS.has(parsed.hostname)) {
+    return rawUrl.replace(/\/+$/, "")
+  }
+  throw new Error("Remote Steward baseUrl must use https:// or loopback http://")
 }
 
 export function deterministicStewardIdempotencyKey(params: {
@@ -93,24 +128,24 @@ function buildHeaders(
 
 function parseReasons(raw: unknown): readonly PolicyEvaluationReason[] {
   if (!Array.isArray(raw)) return []
-  return raw
-    .filter((item): item is Record<string, unknown> => item !== null && typeof item === "object")
-    .map((item) => ({
+  const out: PolicyEvaluationReason[] = []
+  for (const item of raw) {
+    if (!isPlainRecord(item)) continue
+    out.push({
       ruleId: typeof item.ruleId === "string" ? item.ruleId : "remote-policy",
-      ruleType: (typeof item.ruleType === "string" ? item.ruleType : "spending-limit") as PolicyEvaluationReason["ruleType"],
+      ruleType: isStewardPolicyType(item.ruleType) ? item.ruleType : "spending-limit",
       passed: item.passed === true,
       requiresManualApproval: item.requiresManualApproval === true,
       detail: typeof item.detail === "string" ? item.detail : "Remote Steward policy evaluation",
-    }))
+    })
+  }
+  return out
 }
 
 async function readJsonSafe(response: Response): Promise<Record<string, unknown>> {
   try {
     const parsed: unknown = await response.json()
-    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>
-    }
-    return {}
+    return isPlainRecord(parsed) ? parsed : {}
   } catch {
     return {}
   }
@@ -120,13 +155,19 @@ export class RemoteStewardClient {
   private readonly config: RemoteStewardConfig
   private readonly fetchFn: FetchLike
   private readonly baseUrl: string
+  private readonly timeoutMs: number
 
   constructor(config: RemoteStewardConfig) {
-    if (!config.baseUrl || !config.tenantId) {
+    if (!config.baseUrl || !config.tenantId || config.tenantId.trim().length === 0) {
       throw new Error("Remote Steward config requires baseUrl and tenantId")
     }
+    const timeoutMs = config.timeoutMs ?? DEFAULT_REMOTE_TIMEOUT_MS
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
+      throw new Error("Remote Steward timeoutMs must be a positive integer")
+    }
     this.config = config
-    this.baseUrl = config.baseUrl.replace(/\/+$/, "")
+    this.baseUrl = normalizeRemoteBaseUrl(config.baseUrl)
+    this.timeoutMs = timeoutMs
     this.fetchFn = config.fetch ?? globalThis.fetch.bind(globalThis)
   }
 
@@ -217,13 +258,18 @@ export class RemoteStewardClient {
     if (res.status === 401 || res.status === 403) {
       throw new StewardSignerError({ kind: "auth", status: res.status, message: "Unauthorized policy read" })
     }
-    if (res.status !== 200 || !res.body.caps) {
+    const parsedCaps = parseStewardPolicyCaps(res.body.caps)
+    if (res.status !== 200 || parsedCaps === null) {
       throw new StewardSignerError({ kind: "api", status: res.status, message: "Failed to read remote Steward policy" })
     }
-    return res.body.caps as StewardPolicyCaps
+    return parsedCaps
   }
 
   async setPolicy(agentId: AgentId, caps: StewardPolicyCaps): Promise<StewardPolicyCaps> {
+    const capsErr = validateStewardPolicyCaps(caps)
+    if (capsErr !== null) {
+      throw new StewardSignerError({ kind: "api", message: capsErr })
+    }
     const res = await this.requestJson(
       `${this.baseUrl}/v1/agents/${encodeURIComponent(agentId)}/policy`,
       { method: "PUT", body: JSON.stringify({ caps }) },
@@ -234,7 +280,16 @@ export class RemoteStewardClient {
     if (res.status !== 200) {
       throw new StewardSignerError({ kind: "api", status: res.status, message: "Failed to update remote Steward policy" })
     }
-    return (res.body.caps as StewardPolicyCaps | undefined) ?? caps
+    if (res.body.caps === undefined) return caps
+    const parsedCaps = parseStewardPolicyCaps(res.body.caps)
+    if (parsedCaps === null) {
+      throw new StewardSignerError({
+        kind: "api",
+        status: res.status,
+        message: "Remote Steward returned malformed policy caps",
+      })
+    }
+    return parsedCaps
   }
 
   async getRules(agentId: AgentId): Promise<readonly StewardPolicyRule[]> {
@@ -245,16 +300,21 @@ export class RemoteStewardClient {
     if (res.status === 401 || res.status === 403) {
       throw new StewardSignerError({ kind: "auth", status: res.status, message: "Unauthorized policy rules read" })
     }
-    if (res.status !== 200 || !Array.isArray(res.body.rules)) {
+    const parsedRules = parseStewardPolicyRules(res.body.rules)
+    if (res.status !== 200 || parsedRules === null) {
       throw new StewardSignerError({ kind: "api", status: res.status, message: "Failed to read remote Steward rules" })
     }
-    return res.body.rules as readonly StewardPolicyRule[]
+    return parsedRules
   }
 
   async setRules(
     agentId: AgentId,
     rules: readonly StewardPolicyRule[],
   ): Promise<readonly StewardPolicyRule[]> {
+    const rulesErr = validateStewardPolicyRules(rules)
+    if (rulesErr !== null) {
+      throw new StewardSignerError({ kind: "api", message: rulesErr })
+    }
     const res = await this.requestJson(
       `${this.baseUrl}/v1/agents/${encodeURIComponent(agentId)}/policies`,
       { method: "PUT", body: JSON.stringify({ rules }) },
@@ -265,7 +325,16 @@ export class RemoteStewardClient {
     if (res.status !== 200) {
       throw new StewardSignerError({ kind: "api", status: res.status, message: "Failed to update remote Steward rules" })
     }
-    return (res.body.rules as readonly StewardPolicyRule[] | undefined) ?? rules
+    if (res.body.rules === undefined) return rules
+    const parsedRules = parseStewardPolicyRules(res.body.rules)
+    if (parsedRules === null) {
+      throw new StewardSignerError({
+        kind: "api",
+        status: res.status,
+        message: "Remote Steward returned malformed policy rules",
+      })
+    }
+    return parsedRules
   }
 
   async signSolanaOutcome(params: {
@@ -273,6 +342,12 @@ export class RemoteStewardClient {
     readonly messageBytes: Uint8Array
     readonly grant: GovernedSolanaSigningGrant
   }): Promise<StewardSignOutcome> {
+    if (params.grant.agentId !== params.agentId) {
+      throw new StewardSignerError({
+        kind: "auth",
+        message: "Signing grant agentId does not match target Steward agent",
+      })
+    }
     verifyGrantMatchesMessage(params.grant, params.messageBytes, params.grant.signer)
     const messageDigest = normalizedSolanaMessageDigest(params.messageBytes)
     const executionPayloadDigest = sha256BytesHex(params.messageBytes)
@@ -370,6 +445,12 @@ export class RemoteStewardClient {
       messageBytes: Uint8Array,
       grant: GovernedSolanaSigningGrant,
     ): Promise<{ readonly signedTransactionBase64: string; readonly signature: string }> => {
+      if (grant.signer !== params.publicKey) {
+        throw new StewardSignerError({
+          kind: "auth",
+          message: "Signing grant signer does not match configured remote Solana signer",
+        })
+      }
       const outcome = await this.signSolanaOutcome({
         agentId: params.agentId,
         messageBytes,
@@ -416,15 +497,16 @@ export class RemoteStewardClient {
   }
 
   private extractSolanaAddress(body: Record<string, unknown>): WalletAddress {
-    const nested = body.walletAddresses as Record<string, unknown> | undefined
+    const nested = isPlainRecord(body.walletAddresses) ? body.walletAddresses : undefined
     const candidate = body.solanaAddress ?? nested?.solana ?? body.walletAddress
-    if (typeof candidate !== "string" || candidate.length < 32) {
+    const parsed = typeof candidate === "string" ? parseWalletAddress(candidate) : undefined
+    if (parsed === undefined) {
       throw new StewardSignerError({
         kind: "api",
-        message: "Remote Steward agent response missing Solana address",
+        message: "Remote Steward agent response missing valid 32-byte Solana address",
       })
     }
-    return candidate as WalletAddress
+    return parsed
   }
 
   private async requestJson(
@@ -436,6 +518,8 @@ export class RemoteStewardClient {
     try {
       response = await this.fetchFn(url, {
         ...init,
+        redirect: "error",
+        signal: AbortSignal.timeout(this.timeoutMs),
         headers: buildHeaders(this.config, extraHeaders),
       })
     } catch {

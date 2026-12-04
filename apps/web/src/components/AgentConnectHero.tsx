@@ -1,8 +1,16 @@
 import { getAgentLink, getHermesSkillLink, type AgentId, type Platform } from "agent-deeplinks";
-import { AgentIcon, AgentLink } from "agent-deeplinks/react";
+import antigravityIcon from "agent-deeplinks/icons/antigravity.svg";
+import chatgptIcon from "agent-deeplinks/icons/chatgpt.svg";
+import claudeCodeIcon from "agent-deeplinks/icons/claude-code.svg";
+import claudeIcon from "agent-deeplinks/icons/claude.svg";
+import codexIcon from "agent-deeplinks/icons/codex.svg";
+import cursorIcon from "agent-deeplinks/icons/cursor.svg";
+import hermesIcon from "agent-deeplinks/icons/hermes.svg";
+import openclawIcon from "agent-deeplinks/icons/openclaw.svg";
 import { Badge, Button, cn } from "@repo/ui";
 import type { PairingCodeResponseDto } from "@open-scouter/core";
 import type { WorkspaceState } from "../../gen/web.effect.vibe";
+import { assertSafeAgentHref } from "../storage.ts";
 import { buildSkillPrompt } from "../workspace-actions.ts";
 import type { WorkspaceNotice } from "../workspace-controller.ts";
 
@@ -11,16 +19,24 @@ const AGENT_TARGETS: readonly {
   readonly label: string;
   readonly platform: Platform;
   readonly mode: "prompt" | "hermes-skill";
+  readonly icon: string;
   readonly monochromeDark?: boolean;
 }[] = [
-  { id: "antigravity", label: "Antigravity", platform: "desktop", mode: "prompt" },
-  { id: "codex", label: "Codex", platform: "desktop", mode: "prompt", monochromeDark: true },
-  { id: "claude-code", label: "Claude Code", platform: "desktop", mode: "prompt" },
-  { id: "chatgpt", label: "ChatGPT", platform: "web", mode: "prompt", monochromeDark: true },
-  { id: "claude", label: "Claude", platform: "desktop", mode: "prompt" },
-  { id: "cursor", label: "Cursor", platform: "desktop", mode: "prompt", monochromeDark: true },
-  { id: "openclaw", label: "OpenClaw", platform: "desktop", mode: "prompt" },
-  { id: "hermes", label: "Hermes", platform: "desktop", mode: "hermes-skill", monochromeDark: true },
+  { id: "antigravity", label: "Antigravity", platform: "desktop", mode: "prompt", icon: antigravityIcon },
+  { id: "codex", label: "Codex", platform: "desktop", mode: "prompt", icon: codexIcon, monochromeDark: true },
+  { id: "claude-code", label: "Claude Code", platform: "desktop", mode: "prompt", icon: claudeCodeIcon },
+  { id: "chatgpt", label: "ChatGPT", platform: "web", mode: "prompt", icon: chatgptIcon, monochromeDark: true },
+  { id: "claude", label: "Claude", platform: "desktop", mode: "prompt", icon: claudeIcon },
+  { id: "cursor", label: "Cursor", platform: "desktop", mode: "prompt", icon: cursorIcon, monochromeDark: true },
+  { id: "openclaw", label: "OpenClaw", platform: "desktop", mode: "prompt", icon: openclawIcon },
+  {
+    id: "hermes",
+    label: "Hermes",
+    platform: "desktop",
+    mode: "hermes-skill",
+    icon: hermesIcon,
+    monochromeDark: true,
+  },
 ];
 
 export interface AgentConnectHeroProps {
@@ -28,6 +44,8 @@ export interface AgentConnectHeroProps {
   readonly specState: WorkspaceState;
   readonly pairingCode: PairingCodeResponseDto | null;
   readonly notice: WorkspaceNotice | null;
+  readonly canToggleTelegram: boolean;
+  readonly canConfirmPaired: boolean;
   readonly busy: boolean;
   readonly onCopyPrompt: () => void;
   readonly onChooseAgent: (label: string) => void;
@@ -42,6 +60,8 @@ export function AgentConnectHero({
   specState,
   pairingCode,
   notice,
+  canToggleTelegram,
+  canConfirmPaired,
   busy,
   onCopyPrompt,
   onChooseAgent,
@@ -53,11 +73,7 @@ export function AgentConnectHero({
   const cleanOrigin = origin.replace(/\/+$/, "");
   const skillUrl = `${cleanOrigin}/SKILL.md`;
   const prompt = buildSkillPrompt(cleanOrigin);
-  const statusText =
-    notice?.message ??
-    (specState.telegramPaired
-      ? "Telegram connected. Ask your agent for /price, /portfolio, or /quote."
-      : "Agents research markets and draft swaps. Steward signs only after browser approval.");
+  const statusText = notice?.message ?? "";
 
   return (
     <section aria-label="Connect your agent" className="flex flex-col">
@@ -82,7 +98,7 @@ export function AgentConnectHero({
             href="/SKILL.md"
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex h-9 items-center rounded-md border border-border bg-muted/60 px-2.5 font-mono text-xs text-muted-foreground transition-colors hover:border-primary hover:text-foreground"
+            className="inline-flex h-11 items-center rounded-md border border-border bg-muted/60 px-3 font-mono text-xs text-muted-foreground transition-colors motion-reduce:transition-none hover:border-primary hover:text-foreground sm:h-9 sm:px-2.5"
           >
             /SKILL.md
           </a>
@@ -90,7 +106,7 @@ export function AgentConnectHero({
             type="button"
             size="sm"
             variant={specState.skillCopied ? "secondary" : "primary"}
-            className="h-9 min-w-20 font-medium"
+            className="min-w-20 font-medium sm:h-9"
             onClick={onCopyPrompt}
           >
             {specState.skillCopied ? "Copied" : "Copy"}
@@ -100,52 +116,34 @@ export function AgentConnectHero({
 
       <div aria-label="Launch an agent" className="mt-3.5 grid grid-cols-2 gap-2 sm:grid-cols-4">
         {AGENT_TARGETS.map((target) => {
-          const tileClass =
-            "flex h-11 items-center justify-center gap-2 rounded-lg border border-border bg-card/70 px-3 text-xs font-medium text-foreground transition-colors hover:border-primary hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
-
-          if (target.mode === "hermes-skill") {
-            const href = getHermesSkillLink(skillUrl) ?? getAgentLink("hermes", "desktop") ?? undefined;
-            return (
-              <a
-                key={target.id}
-                href={href}
-                target="_blank"
-                rel="noopener noreferrer"
-                aria-label={`Launch ${target.label} with Open Scouter skill`}
-                className={tileClass}
-                onClick={() => onChooseAgent(target.label)}
-              >
-                <AgentIcon
-                  agent={target.id}
-                  width={16}
-                  height={16}
-                  className={cn(target.monochromeDark && "dark:invert")}
-                />
-                <span className="truncate">{target.label}</span>
-              </a>
-            );
-          }
+          const rawHref =
+            target.mode === "hermes-skill"
+              ? (getHermesSkillLink(skillUrl) ?? getAgentLink("hermes", "desktop"))
+              : getAgentLink(target.id, target.platform, { prompt });
+          const safeHref = assertSafeAgentHref(rawHref);
+          if (!safeHref) return null;
 
           return (
-            <AgentLink
+            <a
               key={target.id}
-              agent={target.id}
-              platform={target.platform}
-              options={{ prompt }}
+              href={safeHref}
               target="_blank"
               rel="noopener noreferrer"
               aria-label={`Launch ${target.label} with Open Scouter skill`}
-              className={tileClass}
+              className="flex h-11 items-center justify-center gap-2 rounded-lg border border-border bg-card/70 px-3 text-xs font-medium text-foreground transition-colors motion-reduce:transition-none hover:border-primary hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               onClick={() => onChooseAgent(target.label)}
             >
-              <AgentIcon
-                agent={target.id}
+              <img
+                src={target.icon}
+                alt=""
                 width={16}
                 height={16}
-                className={cn(target.monochromeDark && "dark:invert")}
+                loading="lazy"
+                decoding="async"
+                className={cn("size-4 shrink-0", target.monochromeDark && "dark:invert")}
               />
               <span className="truncate">{target.label}</span>
-            </AgentLink>
+            </a>
           );
         })}
       </div>
@@ -154,17 +152,14 @@ export function AgentConnectHero({
         <Button
           type="button"
           variant="outline"
-          className="text-foreground"
-          disabled={busy || specState.approvalInFlight}
+          disabled={busy || !canToggleTelegram}
           aria-expanded={specState.telegramPanelOpen}
           onClick={onToggleTelegram}
         >
           {specState.telegramPanelOpen ? "Hide Telegram Pairing" : "Connect Telegram"}
         </Button>
         {specState.telegramPaired && (
-          <Badge variant="outline" className="border-ok/40 text-ok">
-            Telegram Connected
-          </Badge>
+          <Badge variant="ok">Telegram Connected</Badge>
         )}
       </div>
 
@@ -200,19 +195,13 @@ export function AgentConnectHero({
                 </p>
               </div>
               <div className="flex shrink-0 items-center gap-2">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="text-foreground"
-                  onClick={onCopyPairingCommand}
-                >
+                <Button type="button" size="sm" variant="outline" onClick={onCopyPairingCommand}>
                   Copy
                 </Button>
                 <Button
                   type="button"
                   size="sm"
-                  disabled={busy || specState.approvalInFlight}
+                  disabled={busy || !canConfirmPaired}
                   onClick={onConfirmTelegramPaired}
                 >
                   Confirm linked

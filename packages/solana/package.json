@@ -1,7 +1,7 @@
 {
   "name": "@open-scouter/solana",
   "version": "0.2.0",
-  "description": "Verified Jupiter route_v2 and Orca Whirlpool decoder plus LiteSVM offline chain for Open Scouter.",
+  "description": "Verified Jupiter v2 strict Whirlpool and general simulation-backed swap verifiers, LiteSVM offline chain, NL swap intent parser, and Solana market research for Open Scouter.",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -33,7 +33,7 @@
     "typescript": "catalog:",
     "vibelang": "catalog:",
     "vibelang-vite": "catalog:",
-    "vibestack": "https://github.com/lalalune/vibestack/releases/download/v0.2.1/vibestack-0.2.1.tgz",
+    "vibestack": "https://github.com/lalalune/vibestack/releases/download/v0.3.4/vibestack-0.3.4.tgz",
     "vite": "catalog:",
     "vitest": "catalog:"
   }

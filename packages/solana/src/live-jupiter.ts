@@ -24,6 +24,7 @@ import {
 
 export const DEFAULT_JUPITER_API_BASE = "https://lite-api.jup.ag";
 const DEFAULT_TIMEOUT_MS = 8_000;
+const UNSIGNED_INT_RE = /^[0-9]+$/;
 
 export type FetchLike = (
   input: string | URL,
@@ -65,6 +66,48 @@ export interface LiveGeneralBuildResult {
   readonly verificationTier: "general-jupiter-sim";
 }
 
+export function assertSafeEndpointUrl(rawUrl: string, label: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new SolanaPolicyError({
+      code: "invalid_route",
+      message: `Invalid ${label} URL`,
+    });
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) {
+    throw new SolanaPolicyError({
+      code: "invalid_route",
+      message: `${label} URL must use https: or loopback http:`,
+    });
+  }
+  return rawUrl.replace(/\/+$/, "");
+}
+
+export function sanitizeEndpointError(rawMessage: string, endpointUrl?: string): string {
+  let cleaned = rawMessage;
+  if (endpointUrl) {
+    try {
+      const parsed = new URL(endpointUrl);
+      const safe = `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+      cleaned = cleaned.split(endpointUrl).join(safe);
+    } catch {
+      cleaned = cleaned.split(endpointUrl).join("[redacted-url]");
+    }
+  }
+  return cleaned.replace(/https?:\/\/[^\s"'<>]+/gi, (match) => {
+    try {
+      const parsed = new URL(match);
+      return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+    } catch {
+      return "[redacted-url]";
+    }
+  });
+}
+
 export function isStrictWhirlpoolPair(inputMint: string, outputMint: string): boolean {
   return (
     (inputMint === WRAPPED_SOL_MINT && outputMint === USDC_MINT) ||
@@ -98,6 +141,43 @@ interface RawJupiterQuoteResponse {
   readonly routePlan?: readonly RawJupiterRoutePlanItem[];
 }
 
+function parsePositiveAtomicBigInt(raw: string, label: string): bigint {
+  if (typeof raw !== "string" || !UNSIGNED_INT_RE.test(raw)) {
+    throw new SolanaPolicyError({ code: "invalid_route", message: `Invalid ${label}` });
+  }
+  const value = BigInt(raw);
+  if (value <= 0n) {
+    throw new SolanaPolicyError({ code: "invalid_route", message: `${label} must be positive` });
+  }
+  return value;
+}
+
+function validateQuoteParams(params: LiveQuoteParams): bigint {
+  if (!isWalletAddress(params.inputMint) || !isWalletAddress(params.outputMint)) {
+    throw new SolanaPolicyError({
+      code: "invalid_route",
+      message: "Input and output mints must be valid Solana base58 addresses",
+    });
+  }
+  if (params.inputMint === params.outputMint) {
+    throw new SolanaPolicyError({
+      code: "invalid_route",
+      message: "Input and output mints must be distinct",
+    });
+  }
+  if (
+    !Number.isInteger(params.slippageBps) ||
+    params.slippageBps < minNlSlippageBps ||
+    params.slippageBps > maxNlSlippageBps
+  ) {
+    throw new SolanaPolicyError({
+      code: "invalid_route",
+      message: `Slippage ${params.slippageBps} bps outside allowed range ${minNlSlippageBps}..${maxNlSlippageBps}`,
+    });
+  }
+  return parsePositiveAtomicBigInt(params.amountAtomic, "atomic input amount");
+}
+
 function extractRouteLabels(routePlan: readonly RawJupiterRoutePlanItem[] | undefined): readonly string[] {
   if (!routePlan || !Array.isArray(routePlan)) return [];
   const items: readonly RawJupiterRoutePlanItem[] = routePlan;
@@ -124,11 +204,6 @@ function resolveQuoteVerificationTier(params: LiveQuoteParams): SwapVerification
     }
     return "strict-whirlpool-route-v2";
   }
-  if (params.onlyOrcaWhirlpool === true) {
-    return isStrictWhirlpoolPair(params.inputMint, params.outputMint)
-      ? "strict-whirlpool-route-v2"
-      : "general-jupiter-sim";
-  }
   return isStrictWhirlpoolPair(params.inputMint, params.outputMint)
     ? "strict-whirlpool-route-v2"
     : "general-jupiter-sim";
@@ -139,6 +214,7 @@ async function fetchJsonWithTimeout(
   url: string,
   init: RequestInit,
   timeoutMs: number,
+  baseUrl: string,
 ): Promise<unknown> {
   try {
     const response = await fetchImpl(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
@@ -151,7 +227,10 @@ async function fetchJsonWithTimeout(
     return await response.json();
   } catch (error) {
     if (error instanceof SolanaPolicyError) throw error;
-    const message = error instanceof Error ? error.message : String(error);
+    const message = sanitizeEndpointError(
+      error instanceof Error ? error.message : String(error),
+      baseUrl,
+    );
     throw new SolanaPolicyError({
       code: "invalid_route",
       message: `Jupiter Swap API v2 request failed: ${message}`,
@@ -167,7 +246,10 @@ export class LiveJupiterClient {
   private readonly nowIso: () => string;
 
   constructor(options: LiveJupiterOptions = {}) {
-    this.baseUrl = (options.baseUrl ?? DEFAULT_JUPITER_API_BASE).replace(/\/+$/, "");
+    this.baseUrl = assertSafeEndpointUrl(
+      options.baseUrl ?? DEFAULT_JUPITER_API_BASE,
+      "Jupiter API",
+    );
     this.apiKey = options.apiKey;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
@@ -183,38 +265,7 @@ export class LiveJupiterClient {
   }
 
   async getQuote(params: LiveQuoteParams): Promise<LiveQuotePreviewDto> {
-    if (!isWalletAddress(params.inputMint) || !isWalletAddress(params.outputMint)) {
-      throw new SolanaPolicyError({
-        code: "invalid_route",
-        message: "Input and output mints must be valid Solana base58 addresses",
-      });
-    }
-    if (params.inputMint === params.outputMint) {
-      throw new SolanaPolicyError({
-        code: "invalid_route",
-        message: "Input and output mints must be distinct",
-      });
-    }
-    if (
-      !Number.isInteger(params.slippageBps) ||
-      params.slippageBps < minNlSlippageBps ||
-      params.slippageBps > maxNlSlippageBps
-    ) {
-      throw new SolanaPolicyError({
-        code: "invalid_route",
-        message: `Slippage ${params.slippageBps} bps outside allowed range ${minNlSlippageBps}..${maxNlSlippageBps}`,
-      });
-    }
-    let amountBig: bigint;
-    try {
-      amountBig = BigInt(params.amountAtomic);
-    } catch {
-      throw new SolanaPolicyError({ code: "invalid_route", message: "Invalid atomic input amount" });
-    }
-    if (amountBig <= 0n) {
-      throw new SolanaPolicyError({ code: "invalid_route", message: "Input amount must be positive" });
-    }
-
+    const amountBig = validateQuoteParams(params);
     const tier = resolveQuoteVerificationTier(params);
     const query = new URLSearchParams({
       inputMint: params.inputMint,
@@ -232,6 +283,7 @@ export class LiveJupiterClient {
       `${this.baseUrl}/swap/v2/quote?${query.toString()}`,
       { method: "GET", headers: this.headers() },
       this.timeoutMs,
+      this.baseUrl,
     )) as RawJupiterQuoteResponse;
 
     if (
@@ -250,8 +302,11 @@ export class LiveJupiterClient {
         message: "Jupiter v2 quote response does not match requested ExactIn parameters",
       });
     }
-    const quotedOut = BigInt(raw.outAmount);
-    const threshold = BigInt(raw.otherAmountThreshold);
+    const quotedOut = parsePositiveAtomicBigInt(raw.outAmount, "Jupiter quote outAmount");
+    const threshold = parsePositiveAtomicBigInt(
+      raw.otherAmountThreshold,
+      "Jupiter quote otherAmountThreshold",
+    );
     const requiredMinimum = minimumOutputBigInt(quotedOut, params.slippageBps);
     if (threshold < requiredMinimum) {
       throw new SolanaPolicyError({
@@ -278,11 +333,15 @@ export class LiveJupiterClient {
   }
 
   async getBuild(params: LiveBuildParams): Promise<LiveVerifiedBuildResult> {
-    let amountBig: bigint;
-    try {
-      amountBig = BigInt(params.amountAtomic);
-    } catch {
-      throw new SolanaPolicyError({ code: "invalid_route", message: "Invalid atomic input amount" });
+    const amountBig = validateQuoteParams(params);
+    if (!isStrictWhirlpoolPair(params.inputMint, params.outputMint)) {
+      throw new SolanaPolicyError({
+        code: "invalid_route",
+        message: "strict-whirlpool-route-v2 tier only supports native SOL and canonical USDC",
+      });
+    }
+    if (!isWalletAddress(params.taker)) {
+      throw new SolanaPolicyError({ code: "invalid_route", message: "Invalid taker wallet address" });
     }
     const query = new URLSearchParams({
       inputMint: params.inputMint,
@@ -301,12 +360,19 @@ export class LiveJupiterClient {
       `${this.baseUrl}/swap/v2/build?${query.toString()}`,
       { method: "GET", headers: this.headers() },
       this.timeoutMs,
+      this.baseUrl,
     )) as Omit<FixtureBuild, "taker"> & { readonly taker?: string };
 
     if (typeof raw !== "object" || raw === null) {
       throw new SolanaPolicyError({
         code: "invalid_route",
         message: "Jupiter v2 build response was malformed",
+      });
+    }
+    if (raw.taker !== undefined && raw.taker !== params.taker) {
+      throw new SolanaPolicyError({
+        code: "invalid_route",
+        message: "Jupiter v2 build taker does not match requested wallet",
       });
     }
     const build: FixtureBuild = {
@@ -355,25 +421,7 @@ export class LiveJupiterClient {
   }
 
   async getGeneralBuild(params: LiveBuildParams): Promise<LiveGeneralBuildResult> {
-    if (
-      !Number.isInteger(params.slippageBps) ||
-      params.slippageBps < minNlSlippageBps ||
-      params.slippageBps > maxNlSlippageBps
-    ) {
-      throw new SolanaPolicyError({
-        code: "invalid_route",
-        message: `Slippage ${params.slippageBps} bps outside allowed range ${minNlSlippageBps}..${maxNlSlippageBps}`,
-      });
-    }
-    let amountBig: bigint;
-    try {
-      amountBig = BigInt(params.amountAtomic);
-    } catch {
-      throw new SolanaPolicyError({ code: "invalid_route", message: "Invalid atomic input amount" });
-    }
-    if (amountBig <= 0n) {
-      throw new SolanaPolicyError({ code: "invalid_route", message: "Input amount must be positive" });
-    }
+    const amountBig = validateQuoteParams(params);
     if (!isWalletAddress(params.taker)) {
       throw new SolanaPolicyError({ code: "invalid_route", message: "Invalid taker wallet address" });
     }
@@ -392,12 +440,19 @@ export class LiveJupiterClient {
       `${this.baseUrl}/swap/v2/build?${query.toString()}`,
       { method: "GET", headers: this.headers() },
       this.timeoutMs,
+      this.baseUrl,
     )) as Omit<FixtureBuild, "taker"> & { readonly taker?: string };
 
     if (typeof raw !== "object" || raw === null) {
       throw new SolanaPolicyError({
         code: "invalid_route",
         message: "Jupiter v2 general build response was malformed",
+      });
+    }
+    if (raw.taker !== undefined && raw.taker !== params.taker) {
+      throw new SolanaPolicyError({
+        code: "invalid_route",
+        message: "Jupiter v2 general build taker does not match requested wallet",
       });
     }
     const build: FixtureBuild = {
@@ -410,6 +465,7 @@ export class LiveJupiterClient {
       params.outputMint,
       amountBig,
       params.slippageBps,
+      params.taker,
     );
 
     return {

@@ -25,6 +25,7 @@ import {
   type WalletAddress,
 } from "@open-scouter/core";
 import {
+  AccountRole,
   address,
   getAddressDecoder,
   getAddressEncoder,
@@ -157,6 +158,10 @@ export function sha256Hex(data: Uint8Array | string): MessageDigest {
   return digest;
 }
 
+const MAX_SAFE_QUOTED_FOR_FLOAT64_CEIL = BigInt(
+  Math.floor((Number.MAX_SAFE_INTEGER - (FULL_BPS - 1)) / FULL_BPS),
+);
+
 export function minimumOutputBigInt(quotedOutput: bigint, slippageBps: number): bigint {
   if (quotedOutput <= 0n || !Number.isInteger(slippageBps) || slippageBps < 0 || slippageBps >= FULL_BPS) {
     throw new Error("Unsupported Jupiter amount or slippage");
@@ -164,7 +169,7 @@ export function minimumOutputBigInt(quotedOutput: bigint, slippageBps: number): 
   const full = BigInt(FULL_BPS);
   const numerator = quotedOutput * (full - BigInt(slippageBps));
   const result = (numerator + full - 1n) / full;
-  if (quotedOutput <= BigInt(Number.MAX_SAFE_INTEGER)) {
+  if (quotedOutput <= MAX_SAFE_QUOTED_FOR_FLOAT64_CEIL) {
     const verified = computeMinimumOutputCeil(Number(quotedOutput), slippageBps);
     if (BigInt(verified) !== result) {
       throw new Error("Minimum output calculation mismatch");
@@ -323,12 +328,35 @@ export function decodeTokenAccountAmount(data: Uint8Array): bigint {
   return view.getBigUint64(64, true);
 }
 
-function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+export function decodeAddressLookupTable(data: Uint8Array): readonly Address[] {
+  if (data.length < 56 || (data.length - 56) % 32 !== 0) {
+    throw new Error("Invalid AddressLookupTable account size");
+  }
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  if (view.getUint32(0, true) !== 1) {
+    throw new Error("Unexpected AddressLookupTable discriminator");
+  }
+  const decoder = getAddressDecoder();
+  const addresses: Address[] = [];
+  for (let offset = 56; offset < data.length; offset += 32) {
+    addresses.push(decoder.decode(data.subarray(offset, offset + 32)));
+  }
+  return addresses;
+}
+
+export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
     if (a[i] !== b[i]) return false;
   }
   return true;
+}
+
+export function accountRole(isSigner: boolean, isWritable: boolean): AccountRole {
+  if (isSigner && isWritable) return AccountRole.WRITABLE_SIGNER;
+  if (isSigner) return AccountRole.READONLY_SIGNER;
+  if (isWritable) return AccountRole.WRITABLE;
+  return AccountRole.READONLY;
 }
 
 function arrayEqual(a: readonly number[], b: readonly number[]): boolean {
@@ -434,7 +462,7 @@ export async function verifyWhirlpools(
       ownerB = group[10];
       vaultB = group[11];
     }
-    const state = accounts[pool];
+    const state = Object.hasOwn(accounts, pool) ? accounts[pool] : undefined;
     if (!state || state.owner !== ORCA_WHIRLPOOL_PROGRAM) {
       throw new Error("Whirlpool state missing or owned by another program");
     }
@@ -467,7 +495,7 @@ export async function verifyWhirlpools(
       [vaultA, actualMintA],
       [vaultB, actualMintB],
     ] as const) {
-      const vaultAcc = accounts[vaultKey];
+      const vaultAcc = Object.hasOwn(accounts, vaultKey) ? accounts[vaultKey] : undefined;
       if (!vaultAcc || vaultAcc.owner !== TOKEN_PROGRAM) {
         throw new Error("Whirlpool vault has unexpected owner");
       }
@@ -518,19 +546,38 @@ export function encodePubkeyAddress(raw32Bytes: Uint8Array): WalletAddress {
   return wallet;
 }
 
+export function makeTransactionWithSignature(
+  messageBytes: Uint8Array,
+  signer: Address,
+  signatureBytes: Uint8Array,
+): Transaction {
+  if (signatureBytes.length !== 64) {
+    throw new Error("Expected 64-byte Ed25519 signature");
+  }
+  const wire = new Uint8Array(1 + 64 + messageBytes.length);
+  wire[0] = 1;
+  wire.set(signatureBytes, 1);
+  wire.set(messageBytes, 65);
+  const tx = getTransactionDecoder().decode(wire);
+  if (!Object.hasOwn(tx.signatures, signer)) {
+    throw new Error("Transaction message fee payer does not match expected signer");
+  }
+  return tx;
+}
+
 export function encodeSignedTransactionWire(
   messageBytes: Uint8Array,
-  signer: WalletAddress,
+  _signer: WalletAddress,
   signatureBytes: Uint8Array,
 ): Uint8Array {
   if (signatureBytes.length !== 64) {
     throw new Error("Expected 64-byte Ed25519 signature");
   }
-  const tx = {
-    messageBytes,
-    signatures: { [address(signer)]: signatureBytes },
-  } as unknown as Transaction;
-  return new Uint8Array(getTransactionEncoder().encode(tx));
+  const wire = new Uint8Array(1 + 64 + messageBytes.length);
+  wire[0] = 1;
+  wire.set(signatureBytes, 1);
+  wire.set(messageBytes, 65);
+  return wire;
 }
 
 export function normalizedSolanaMessageDigest(messageBytes: Uint8Array): MessageDigest {
@@ -624,9 +671,10 @@ export function unpackSignedTransactionBase64(encoded: string): DecodedSignedTra
   return unpackSignedTransaction(rawBytes);
 }
 
-function resolveMessageAccounts(
+export function resolveMessageAccounts(
   compiled: CompiledTransactionMessage,
   lookupTables: ReadonlyMap<string, readonly string[]>,
+  onError: (message: string) => Error = (message) => new Error(message),
 ): readonly string[] {
   const accounts: string[] = [...compiled.staticAccounts];
   if (compiled.version === 0 && compiled.addressTableLookups) {
@@ -635,17 +683,17 @@ function resolveMessageAccounts(
     for (const lookup of compiled.addressTableLookups) {
       const table = lookupTables.get(lookup.lookupTableAddress);
       if (!table) {
-        throw new Error(`Unknown address lookup table ${lookup.lookupTableAddress}`);
+        throw onError(`Unknown address lookup table ${lookup.lookupTableAddress}`);
       }
       for (const idx of lookup.writableIndexes) {
         if (idx < 0 || idx >= table.length) {
-          throw new Error("Address lookup table writable index out of bounds");
+          throw onError("Address lookup table writable index out of bounds");
         }
         writable.push(table[idx]);
       }
       for (const idx of lookup.readonlyIndexes) {
         if (idx < 0 || idx >= table.length) {
-          throw new Error("Address lookup table readonly index out of bounds");
+          throw onError("Address lookup table readonly index out of bounds");
         }
         readonlyList.push(table[idx]);
       }

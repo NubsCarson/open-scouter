@@ -16,7 +16,7 @@ import {
   TOKEN_PROGRAM,
   USDC_MINT,
   WRAPPED_SOL_MINT,
-  parseWalletAddress,
+  isWalletAddress,
   type BroadcastReceipt,
   type CompiledSwapMessage,
   type DecodedExactInput,
@@ -32,8 +32,6 @@ import {
   compileTransactionMessage,
   compressTransactionMessageUsingAddressLookupTables,
   createTransactionMessage,
-  getAddressDecoder,
-  getAddressEncoder,
   getCompiledTransactionMessageEncoder,
   lamports,
   setTransactionMessageFeePayer,
@@ -42,15 +40,18 @@ import {
   type Address,
   type AddressesByLookupTableAddress,
   type Instruction,
-  type Transaction,
 } from "@solana/kit";
 import { Clock, FailedTransactionMetadata, LiteSVM, Rent } from "litesvm";
+import { encodeSplTokenAccountData } from "./jupiter-general.ts";
 import { verifySimulationAccounting } from "./jupiter-pure.ts";
 import {
+  accountRole,
+  decodeAddressLookupTable,
   decodeBase64Strict,
   decodeCanonicalMessage,
   decodeTokenAccountAmount,
   deriveAta,
+  makeTransactionWithSignature,
   mintGovernedSolanaSigningGrant,
   sha256Hex,
   unpackSignedTransaction,
@@ -145,22 +146,6 @@ export function decodeClockSysvar(data: Uint8Array): Clock {
   return new Clock(slot, epochStartTimestamp, epoch, leaderScheduleEpoch, unixTimestamp);
 }
 
-export function decodeAddressLookupTable(data: Uint8Array): readonly Address[] {
-  if (data.length < 56 || (data.length - 56) % 32 !== 0) {
-    throw new Error("Invalid AddressLookupTable account size");
-  }
-  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  if (view.getUint32(0, true) !== 1) {
-    throw new Error("Unexpected AddressLookupTable discriminator");
-  }
-  const decoder = getAddressDecoder();
-  const addresses: Address[] = [];
-  for (let offset = 56; offset < data.length; offset += 32) {
-    addresses.push(decoder.decode(data.subarray(offset, offset + 32)));
-  }
-  return addresses;
-}
-
 export function verifyProgramProvenance(fixturesDir: string): readonly VerifiedProgramBinary[] {
   const provenancePath = path.join(fixturesDir, "program-provenance.json");
   const raw = JSON.parse(fs.readFileSync(provenancePath, "utf8")) as unknown;
@@ -171,7 +156,11 @@ export function verifyProgramProvenance(fixturesDir: string): readonly VerifiedP
   const seen = new Set<string>();
   for (const item of raw) {
     const entry = item as ProgramProvenanceEntry;
-    if (typeof entry.address !== "string" || typeof entry.elf_sha256 !== "string") {
+    if (
+      typeof entry.address !== "string" ||
+      !isWalletAddress(entry.address) ||
+      typeof entry.elf_sha256 !== "string"
+    ) {
       throw new Error("Malformed program provenance entry");
     }
     const elfGzPath = path.join(fixturesDir, `${entry.address}.elf.gz`);
@@ -191,13 +180,6 @@ export function verifyProgramProvenance(fixturesDir: string): readonly VerifiedP
     throw new Error("Fixture provenance manifest missing Jupiter or Orca Whirlpool program");
   }
   return verified;
-}
-
-function accountRole(isSigner: boolean, isWritable: boolean): AccountRole {
-  if (isSigner && isWritable) return AccountRole.WRITABLE_SIGNER;
-  if (isSigner) return AccountRole.READONLY_SIGNER;
-  if (isWritable) return AccountRole.WRITABLE;
-  return AccountRole.READONLY;
 }
 
 function encodeComputeLimitData(units: number): Uint8Array {
@@ -222,22 +204,39 @@ function encodeSystemTransferData(lamportAmount: bigint): Uint8Array {
   return buf;
 }
 
-function encodeInitialTokenAccount(mint: string, owner: string, amount: bigint, isNative: boolean): Uint8Array {
-  const encoder = getAddressEncoder();
-  const data = new Uint8Array(165);
-  data.set(encoder.encode(address(mint)), 0);
-  data.set(encoder.encode(address(owner)), 32);
-  const view = new DataView(data.buffer);
-  view.setBigUint64(64, amount, true);
-  data[108] = 1;
-  if (isNative) {
-    view.setUint32(109, 1, true);
-    view.setBigUint64(113, FIXTURE_RENT_LAMPORTS, true);
+function tightenSqliteFileModes(dbPath: string): void {
+  for (const suffix of ["", "-wal", "-shm"]) {
+    const candidate = `${dbPath}${suffix}`;
+    if (fs.existsSync(candidate)) {
+      fs.chmodSync(candidate, 0o600);
+    }
   }
-  return data;
 }
 
-function runJournalTx<T>(db: DatabaseSync, fn: () => T): T {
+function parseChainJournalRow(raw: unknown): ChainJournalRow {
+  if (!raw || typeof raw !== "object") {
+    throw new Error("Malformed offline chain journal row");
+  }
+  const row = raw as Record<string, unknown>;
+  if (
+    typeof row.sequence !== "number" ||
+    typeof row.signature !== "string" ||
+    !(row.signed instanceof Uint8Array) ||
+    typeof row.receipt !== "string" ||
+    (row.outcome !== null && typeof row.outcome !== "string")
+  ) {
+    throw new Error("Malformed offline chain journal row");
+  }
+  return {
+    sequence: row.sequence,
+    signature: row.signature,
+    signed: row.signed,
+    receipt: row.receipt,
+    outcome: row.outcome,
+  };
+}
+
+export function runJournalTx<T>(db: DatabaseSync, fn: () => T): T {
   db.exec("BEGIN IMMEDIATE");
   try {
     const result = fn();
@@ -247,7 +246,7 @@ function runJournalTx<T>(db: DatabaseSync, fn: () => T): T {
     try {
       db.exec("ROLLBACK");
     } catch {
-      return error as never;
+      throw error;
     }
     throw error;
   }
@@ -375,6 +374,7 @@ export class LocalChain {
       journalDb.exec(`
         PRAGMA journal_mode=WAL;
         PRAGMA synchronous=FULL;
+        PRAGMA busy_timeout=5000;
         CREATE TABLE IF NOT EXISTS fixture(direction TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS transactions(
           sequence INTEGER PRIMARY KEY,
@@ -383,6 +383,7 @@ export class LocalChain {
           receipt TEXT NOT NULL
         );
       `);
+      tightenSqliteFileModes(options.journalPath);
       const columns = journalDb.prepare("PRAGMA table_info(transactions)").all() as Array<{ name: string }>;
       if (!columns.some((col) => col.name === "outcome")) {
         runJournalTx(journalDb, () => {
@@ -403,6 +404,7 @@ export class LocalChain {
         journalDb.close();
         throw new Error("Data directory is bound to another local fixture");
       }
+      tightenSqliteFileModes(options.journalPath);
     }
 
     const chain = new LocalChain({
@@ -432,9 +434,10 @@ export class LocalChain {
 
   private async replayJournal(): Promise<void> {
     if (!this.journalDb) return;
-    const rows = this.journalDb
+    const rawRows = this.journalDb
       .prepare("SELECT sequence, signature, signed, receipt, outcome FROM transactions ORDER BY sequence")
-      .all() as unknown as ChainJournalRow[];
+      .all();
+    const rows = rawRows.map(parseChainJournalRow);
     for (const row of rows) {
       const rawBytes = new Uint8Array(row.signed);
       const unpacked = unpackSignedTransaction(rawBytes);
@@ -531,11 +534,12 @@ export class LocalChain {
     for (const mint of [WRAPPED_SOL_MINT, USDC_MINT] as const) {
       const ataAddr = await deriveAta(wallet, mint);
       const isNative = mint === WRAPPED_SOL_MINT;
-      const data = encodeInitialTokenAccount(
+      const data = encodeSplTokenAccountData(
         mint,
         wallet,
         isNative ? 0n : INITIAL_USDC_ATOMS,
-        isNative,
+        165,
+        isNative ? { isNativeRentLamports: FIXTURE_RENT_LAMPORTS } : {},
       );
       this.svm.setAccount({
         address: ataAddr,
@@ -651,12 +655,7 @@ export class LocalChain {
     }
     const wallet = compiled.staticAccounts[0];
     const walletAddr = address(wallet);
-    const unsignedTx = {
-      messageBytes,
-      signatures: {
-        [walletAddr]: new Uint8Array(64),
-      },
-    } as unknown as Transaction;
+    const unsignedTx = makeTransactionWithSignature(messageBytes, walletAddr, new Uint8Array(64));
 
     this.svm.withSigverify(false);
     let simResult;
@@ -913,12 +912,4 @@ export class LocalChain {
       ...(chainError ? { chainError } : {}),
     };
   }
-}
-
-export function walletFromAddress(raw: string): WalletAddress {
-  const parsed = parseWalletAddress(raw);
-  if (!parsed) {
-    throw new Error(`Invalid Solana wallet address: ${raw}`);
-  }
-  return parsed;
 }

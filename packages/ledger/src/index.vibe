@@ -6,7 +6,7 @@ import {
   SolanaChainPort,
   type MarketResearchHandle,
 } from "@open-scouter/core"
-import type { LiveJupiterClient } from "@open-scouter/solana"
+import type { LiveJupiterClient, LiveSolanaRpcClient } from "@open-scouter/solana"
 import * as LedgerSpec from "../gen/ledger.effect.vibe"
 import {
   createLoopbackHttpServer,
@@ -94,6 +94,7 @@ export interface LoopbackServerConfig {
   readonly staticDir?: string
   readonly market?: MarketResearchHandle
   readonly liveJupiter?: LiveJupiterClient
+  readonly liveRpc?: LiveSolanaRpcClient
 }
 
 export effect function startLoopbackHttpServer(config: LoopbackServerConfig = {}) {
@@ -112,6 +113,7 @@ export effect function startLoopbackHttpServer(config: LoopbackServerConfig = {}
           staticDir: config.staticDir,
           market: config.market,
           liveJupiter: config.liveJupiter,
+          liveRpc: config.liveRpc,
           ports: {
             chain,
             custody,
@@ -119,6 +121,7 @@ export effect function startLoopbackHttpServer(config: LoopbackServerConfig = {}
             auth,
             market: config.market,
             liveJupiter: config.liveJupiter,
+            liveRpc: config.liveRpc,
           },
         }),
       catch: (error) =>

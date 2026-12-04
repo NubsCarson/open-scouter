@@ -1,6 +1,8 @@
 import {
   MarketResearchError,
   MarketResearchPort,
+  TOKEN_2022_PROGRAM,
+  TOKEN_PROGRAM,
   USDC_MINT,
   WRAPPED_SOL_MINT,
   isWalletAddress,
@@ -24,6 +26,8 @@ const DEFILLAMA_BASE = "https://api.llama.fi";
 const BIRDEYE_BASE = "https://public-api.birdeye.so";
 const DEFAULT_TIMEOUT_MS = 8_000;
 const DEFAULT_CACHE_TTL_MS = 30_000;
+const MAX_CACHE_ENTRIES = 512;
+const MAX_PRICE_CONCURRENCY = 5;
 const PROTOCOL_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/i;
 
 export interface MarketResearchOptions {
@@ -82,6 +86,51 @@ interface DefiLlamaProtocolResponse {
   readonly currentChainTvls?: Readonly<Record<string, number>>;
   readonly change_1d?: number;
   readonly chains?: readonly string[];
+}
+
+function setBoundedCache<T>(
+  cache: Map<string, CacheEntry<T>>,
+  key: string,
+  value: T,
+  expiresAt: number,
+  nowMs: number,
+): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  }
+  if (cache.size >= MAX_CACHE_ENTRIES) {
+    for (const [entryKey, entry] of cache.entries()) {
+      if (entry.expiresAt <= nowMs) {
+        cache.delete(entryKey);
+      }
+    }
+  }
+  while (cache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+  cache.set(key, { expiresAt, value });
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  const runners = Array.from({ length: workerCount }, async () => {
+    while (nextIndex < items.length) {
+      const current = nextIndex;
+      nextIndex += 1;
+      results[current] = await worker(items[current]);
+    }
+  });
+  await Promise.all(runners);
+  return results;
 }
 
 async function fetchMarketJson(
@@ -268,7 +317,7 @@ async function fetchTokenSnapshotAsync(
     fetchedAt: new Date(currentMs).toISOString(),
     coverageLimit,
   };
-  ctx.tokenCache.set(cacheKey, { expiresAt: currentMs + ctx.cacheTtlMs, value: snapshot });
+  setBoundedCache(ctx.tokenCache, cacheKey, snapshot, currentMs + ctx.cacheTtlMs, currentMs);
   return snapshot;
 }
 
@@ -324,7 +373,7 @@ async function fetchProtocolTvlAsync(
     source: "defillama",
     fetchedAt: new Date(currentMs).toISOString(),
   };
-  ctx.protocolCache.set(trimmed, { expiresAt: currentMs + ctx.cacheTtlMs, value: snapshot });
+  setBoundedCache(ctx.protocolCache, trimmed, snapshot, currentMs + ctx.cacheTtlMs, currentMs);
   return snapshot;
 }
 
@@ -383,8 +432,13 @@ async function fetchLiveRpcPortfolio(
   let solLamports: bigint;
   let splAccounts;
   try {
-    solLamports = await rpc.getBalance(wallet);
-    splAccounts = await rpc.getTokenAccountsByOwner(wallet);
+    const [balance, splLegacy, spl2022] = await Promise.all([
+      rpc.getBalance(wallet),
+      rpc.getTokenAccountsByOwner(wallet, TOKEN_PROGRAM),
+      rpc.getTokenAccountsByOwner(wallet, TOKEN_2022_PROGRAM),
+    ]);
+    solLamports = balance;
+    splAccounts = [...splLegacy, ...spl2022];
   } catch (error) {
     throw new MarketResearchError({
       code: "unavailable",
@@ -402,8 +456,22 @@ async function fetchLiveRpcPortfolio(
     }
   };
 
+  const uniqueMintsToPrice = new Set<string>([WRAPPED_SOL_MINT]);
+  for (const acc of splAccounts) {
+    if (acc.mint !== USDC_MINT) {
+      uniqueMintsToPrice.add(acc.mint);
+    }
+  }
+  const priceEntries = await mapWithConcurrency(
+    [...uniqueMintsToPrice],
+    MAX_PRICE_CONCURRENCY,
+    async (mint) => [mint, await lookupPrice(mint)] as const,
+  );
+  const priceByMint = new Map<string, number | null>(priceEntries);
+  priceByMint.set(USDC_MINT, 1);
+
   const tokens: PortfolioBalanceItem[] = [];
-  const solPrice = await lookupPrice(WRAPPED_SOL_MINT);
+  const solPrice = priceByMint.get(WRAPPED_SOL_MINT) ?? null;
   const solUi = formatAtomicAmount(solLamports, 9);
   tokens.push({
     mint: WRAPPED_SOL_MINT,
@@ -416,7 +484,7 @@ async function fetchLiveRpcPortfolio(
 
   for (const acc of splAccounts) {
     const known = resolveTokenMint(acc.mint);
-    const price = await lookupPrice(acc.mint);
+    const price = priceByMint.get(acc.mint) ?? null;
     const uiNum = Number(acc.uiAmount);
     tokens.push({
       mint: acc.mint,

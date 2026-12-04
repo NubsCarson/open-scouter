@@ -59,6 +59,7 @@ export {
   formatPortfolioSnapshot,
   formatProtocolTvlSnapshot,
   formatTokenSnapshot,
+  type BridgeQueryOptions,
   type CerebrasChatClient,
   type CerebrasChatClientOptions,
   type ChatCompletionRequest,

@@ -1,6 +1,7 @@
-import { mkdtempSync, rmSync, statSync } from "node:fs"
+import { mkdtempSync, rmSync, statSync, symlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { DatabaseSync } from "node:sqlite"
 import * as loginOracle from "../gen/auth__login.ts"
 import * as pairingOracle from "../gen/auth__pairing.ts"
 import { check as checkConformance, type Found } from "../gen/_conformance.ts"
@@ -18,6 +19,35 @@ export async function withTempStateDir<T>(fn: (dir: string) => Promise<T>): Prom
 
 export function fileModeOctal(filePath: string): number {
   return statSync(filePath).mode & 0o777
+}
+
+export function createSymlinkForTest(target: string, linkPath: string): void {
+  symlinkSync(target, linkPath)
+}
+
+export function dumpAuthSqliteTablesForTest(dbPath: string): readonly string[] {
+  const db = new DatabaseSync(dbPath, { open: true, readOnly: true })
+  try {
+    const queries = [
+      "SELECT * FROM login_links",
+      "SELECT * FROM browser_sessions",
+      "SELECT * FROM challenges",
+      "SELECT * FROM sessions",
+      "SELECT * FROM pairing_codes",
+      "SELECT * FROM chat_links",
+      "SELECT * FROM telegram_pairing_events",
+    ]
+    const out: string[] = []
+    for (const sql of queries) {
+      const rows = db.prepare(sql).all()
+      for (const row of rows) {
+        out.push(JSON.stringify(row))
+      }
+    }
+    return out
+  } finally {
+    db.close()
+  }
 }
 
 export async function portalFetch(
@@ -83,6 +113,11 @@ export async function rawPostFetch(
   return { status: response.status, headers: response.headers, text }
 }
 
+function parsedEvent<E>(event: E | undefined): E {
+  if (event === undefined) throw new Error("expected valid spec event")
+  return event
+}
+
 export async function runPairingConformanceCheck() {
   const found: Found<Parameters<typeof pairingOracle.step>[1]> = {
     spec: "auth__pairing",
@@ -96,8 +131,8 @@ export async function runPairingConformanceCheck() {
       "advancePairingTime",
     ],
     events: [
-      { type: "issuePairingCode", code: "code-a", by: "BrowserOwner" },
-      { type: "issuePairingCode", code: "code-b", by: "ChatAgent" },
+      { ...parsedEvent(pairingOracle.parseEvent({ type: "issuePairingCode", code: "code-a" })), by: "BrowserOwner" },
+      { ...parsedEvent(pairingOracle.parseEvent({ type: "issuePairingCode", code: "code-b" })), by: "ChatAgent" },
       {
         type: "consumePairingLink",
         botId: 1,
@@ -145,7 +180,7 @@ export async function runPairingConformanceCheck() {
         story: "Story: Pair one private Telegram chat per bot with replay protection",
         rule: "sometimesPairedAndAdmitted",
         events: [
-          { type: "issuePairingCode", code: "code-a", by: "BrowserOwner" },
+          { ...parsedEvent(pairingOracle.parseEvent({ type: "issuePairingCode", code: "code-a" })), by: "BrowserOwner" },
           {
             type: "consumePairingLink",
             botId: 1,
@@ -196,14 +231,14 @@ export async function runLoginConformanceCheck() {
       "advanceLoginTime",
     ],
     events: [
-      { type: "issueLoginLink", tgId: 101, eventId: 1, token: "link-1", by: "ChatAgent" },
-      { type: "issueLoginLink", tgId: 101, eventId: 2, token: "link-2", by: "ChatAgent" },
-      { type: "beginBrowserLogin", bSecret: "bsec-1", code: 123456, tokenMatches: true, by: "BrowserOwner" },
+      { ...parsedEvent(loginOracle.parseEvent({ type: "issueLoginLink", tgId: 101, eventId: 1, token: "link-1" })), by: "ChatAgent" },
+      { ...parsedEvent(loginOracle.parseEvent({ type: "issueLoginLink", tgId: 101, eventId: 2, token: "link-2" })), by: "ChatAgent" },
+      { ...parsedEvent(loginOracle.parseEvent({ type: "beginBrowserLogin", bSecret: "bsec-1", code: 123456, tokenMatches: true })), by: "BrowserOwner" },
       { type: "failApprovalDelivery", by: "ChainWorld" },
       { type: "confirmTelegramLogin", tgId: 101, allow: true, by: "ChatAgent" },
       { type: "confirmTelegramLogin", tgId: 101, allow: false, by: "ChatAgent" },
       { type: "confirmTelegramLogin", tgId: 202, allow: true, by: "ChatAgent" },
-      { type: "exchangeBrowserLogin", sToken: "sess-1", secretMatches: true, by: "BrowserOwner" },
+      { ...parsedEvent(loginOracle.parseEvent({ type: "exchangeBrowserLogin", sToken: "sess-1", secretMatches: true })), by: "BrowserOwner" },
       { type: "revokeBrowserSession", by: "BrowserOwner" },
       { type: "suspendAccount", by: "ChainWorld" },
       { type: "reactivateAccount", by: "ChainWorld" },
@@ -214,10 +249,10 @@ export async function runLoginConformanceCheck() {
         story: "Story: Confirm browser sign-in in Telegram and enforce permanent session revocation",
         rule: "sometimesSessionRevokedAfterSuspend",
         events: [
-          { type: "issueLoginLink", tgId: 101, eventId: 1, token: "link-1", by: "ChatAgent" },
-          { type: "beginBrowserLogin", bSecret: "bsec-1", code: 123456, tokenMatches: true, by: "BrowserOwner" },
+          { ...parsedEvent(loginOracle.parseEvent({ type: "issueLoginLink", tgId: 101, eventId: 1, token: "link-1" })), by: "ChatAgent" },
+          { ...parsedEvent(loginOracle.parseEvent({ type: "beginBrowserLogin", bSecret: "bsec-1", code: 123456, tokenMatches: true })), by: "BrowserOwner" },
           { type: "confirmTelegramLogin", tgId: 101, allow: true, by: "ChatAgent" },
-          { type: "exchangeBrowserLogin", sToken: "sess-1", secretMatches: true, by: "BrowserOwner" },
+          { ...parsedEvent(loginOracle.parseEvent({ type: "exchangeBrowserLogin", sToken: "sess-1", secretMatches: true })), by: "BrowserOwner" },
           { type: "suspendAccount", by: "ChainWorld" },
           { type: "revokeBrowserSession", by: "BrowserOwner" },
           { type: "reactivateAccount", by: "ChainWorld" },

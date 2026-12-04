@@ -1,7 +1,20 @@
 import {
+  BONK_MINT,
+  BSOL_MINT,
+  JITOSOL_MINT,
+  JUP_MINT,
+  KNOWN_SOLANA_TOKENS,
+  KNOWN_SOLANA_TOKENS_BY_MINT,
+  MSOL_MINT,
+  ORCA_MINT,
+  PYTH_MINT,
+  RAY_MINT,
   USDC_MINT,
+  USDT_MINT,
+  WIF_MINT,
   WRAPPED_SOL_MINT,
   isWalletAddress,
+  type KnownSolanaToken,
   type NlSwapDirection,
   type NlSwapIntent,
   type NlSwapParseResult,
@@ -12,6 +25,19 @@ import {
   minNlSlippageBps,
   qualifyNlSwapIntent,
 } from "../gen/solana.ts";
+
+export {
+  BONK_MINT,
+  BSOL_MINT,
+  JITOSOL_MINT,
+  JUP_MINT,
+  MSOL_MINT,
+  ORCA_MINT,
+  PYTH_MINT,
+  RAY_MINT,
+  USDT_MINT,
+  WIF_MINT,
+};
 
 export interface KnownTokenInfo {
   readonly symbol: string;
@@ -25,47 +51,10 @@ export interface ResolvedTokenInfo {
   readonly decimals: number | null;
 }
 
-export const USDT_MINT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB" as const;
-export const BONK_MINT = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263" as const;
-export const JUP_MINT = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN" as const;
-export const RAY_MINT = "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R" as const;
-export const ORCA_MINT = "orcaEKTdK7LKz57vaAYr9QeNsVEPfiu6QeMU1kektZE" as const;
-export const WIF_MINT = "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm" as const;
-export const JITOSOL_MINT = "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn" as const;
-export const MSOL_MINT = "mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So" as const;
-export const BSOL_MINT = "bSo13r4TkiE4KumL71LsHTPpL2euBYLFx6h9HP3piy1" as const;
-export const PYTH_MINT = "HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3" as const;
+export const KNOWN_TOKEN_REGISTRY: Readonly<Record<string, KnownTokenInfo>> = KNOWN_SOLANA_TOKENS;
 
-export const KNOWN_TOKEN_REGISTRY: Readonly<Record<string, KnownTokenInfo>> = {
-  SOL: { symbol: "SOL", mint: WRAPPED_SOL_MINT, decimals: 9 },
-  WSOL: { symbol: "SOL", mint: WRAPPED_SOL_MINT, decimals: 9 },
-  USDC: { symbol: "USDC", mint: USDC_MINT, decimals: 6 },
-  USDT: { symbol: "USDT", mint: USDT_MINT, decimals: 6 },
-  BONK: { symbol: "BONK", mint: BONK_MINT, decimals: 5 },
-  JUP: { symbol: "JUP", mint: JUP_MINT, decimals: 6 },
-  RAY: { symbol: "RAY", mint: RAY_MINT, decimals: 6 },
-  ORCA: { symbol: "ORCA", mint: ORCA_MINT, decimals: 6 },
-  WIF: { symbol: "WIF", mint: WIF_MINT, decimals: 6 },
-  JITOSOL: { symbol: "JitoSOL", mint: JITOSOL_MINT, decimals: 9 },
-  MSOL: { symbol: "mSOL", mint: MSOL_MINT, decimals: 9 },
-  BSOL: { symbol: "bSOL", mint: BSOL_MINT, decimals: 9 },
-  PYTH: { symbol: "PYTH", mint: PYTH_MINT, decimals: 6 },
-};
-
-const MINT_TO_TOKEN: Readonly<Record<string, KnownTokenInfo>> = {
-  [WRAPPED_SOL_MINT]: KNOWN_TOKEN_REGISTRY.SOL,
-  [USDC_MINT]: KNOWN_TOKEN_REGISTRY.USDC,
-  [USDT_MINT]: KNOWN_TOKEN_REGISTRY.USDT,
-  [BONK_MINT]: KNOWN_TOKEN_REGISTRY.BONK,
-  [JUP_MINT]: KNOWN_TOKEN_REGISTRY.JUP,
-  [RAY_MINT]: KNOWN_TOKEN_REGISTRY.RAY,
-  [ORCA_MINT]: KNOWN_TOKEN_REGISTRY.ORCA,
-  [WIF_MINT]: KNOWN_TOKEN_REGISTRY.WIF,
-  [JITOSOL_MINT]: KNOWN_TOKEN_REGISTRY.JITOSOL,
-  [MSOL_MINT]: KNOWN_TOKEN_REGISTRY.MSOL,
-  [BSOL_MINT]: KNOWN_TOKEN_REGISTRY.BSOL,
-  [PYTH_MINT]: KNOWN_TOKEN_REGISTRY.PYTH,
-};
+const TOKEN_BY_SYMBOL = new Map<string, KnownSolanaToken>(Object.entries(KNOWN_SOLANA_TOKENS));
+const TOKEN_BY_MINT = new Map<string, KnownSolanaToken>(Object.entries(KNOWN_SOLANA_TOKENS_BY_MINT));
 
 const DEFAULT_SLIPPAGE_BPS = 50;
 const AMOUNT_RE = /^-?(?:\d+(?:\.\d*)?|\.\d+)$/;
@@ -85,13 +74,13 @@ export function resolveTokenMint(
 ): ResolvedTokenInfo | null {
   const cleaned = raw.trim().replace(/^[$@]+/, "");
   if (cleaned.length === 0) return null;
-  const upper = cleaned.toUpperCase();
-  const bySymbol = KNOWN_TOKEN_REGISTRY[upper];
+  const bySymbol = TOKEN_BY_SYMBOL.get(cleaned.toUpperCase());
   if (bySymbol) return bySymbol;
-  const byKnownMint = MINT_TO_TOKEN[cleaned];
+  const byKnownMint = TOKEN_BY_MINT.get(cleaned);
   if (byKnownMint) return byKnownMint;
   if (isWalletAddress(cleaned)) {
-    const override = tokenDecimals?.[cleaned];
+    const override =
+      tokenDecimals && Object.hasOwn(tokenDecimals, cleaned) ? tokenDecimals[cleaned] : undefined;
     return {
       symbol: cleaned.slice(0, 6),
       mint: cleaned,
@@ -159,10 +148,17 @@ function extractSlippageClause(input: string): ExtractedSlippage {
     return { remaining, slippageBps: 0, invalidReason: "Slippage must be a valid finite number" };
   }
   const bps = unit === "%" ? Math.round(rawNum * 100) : rawNum;
-  if (!Number.isInteger(bps) || bps < minNlSlippageBps || bps > maxNlSlippageBps) {
+  if (!Number.isInteger(bps)) {
     return {
       remaining,
-      slippageBps: Math.trunc(bps),
+      slippageBps: 0,
+      invalidReason: `Slippage must be an integer between ${minNlSlippageBps} and ${maxNlSlippageBps} bps`,
+    };
+  }
+  if (bps < minNlSlippageBps || bps > maxNlSlippageBps) {
+    return {
+      remaining,
+      slippageBps: 0,
       invalidReason: `Slippage must be between ${minNlSlippageBps} and ${maxNlSlippageBps} bps`,
     };
   }
@@ -260,9 +256,10 @@ function extractSwapShape(cleaned: string): ParsedShape | ClarifyShape {
     };
   }
 
-  const missingAmount = /^(?:swap|quote|convert|trade|buy|sell)\s+([A-Za-z0-9$@]+)(?:\s+(?:to|for|into|of)\s+([A-Za-z0-9$@]+))?$/i.exec(
-    withoutCmd,
-  );
+  const missingAmount =
+    /^(?:swap|quote|convert|trade|buy|sell)\s+([A-Za-z0-9$@]+)(?:\s+(?:to|for|into|of)\s+([A-Za-z0-9$@]+))?$/i.exec(
+      withoutCmd,
+    );
   if (missingAmount) {
     return {
       kind: "clarify",
@@ -271,9 +268,10 @@ function extractSwapShape(cleaned: string): ParsedShape | ClarifyShape {
     };
   }
 
-  const missingOutput = /^(?:swap|quote|convert|trade|buy)\s+(-?(?:\d+(?:\.\d*)?|\.\d+))\s+([A-Za-z0-9$@]+)$/i.exec(
-    withoutCmd,
-  );
+  const missingOutput =
+    /^(?:swap|quote|convert|trade|buy)\s+(-?(?:\d+(?:\.\d*)?|\.\d+))\s+([A-Za-z0-9$@]+)$/i.exec(
+      withoutCmd,
+    );
   if (missingOutput) {
     return {
       kind: "clarify",
@@ -327,10 +325,8 @@ export function parseNlSwapIntent(
   const normalized = text.trim().replace(/\s+/g, " ");
   const { remaining, slippageBps, invalidReason } = extractSlippageClause(normalized);
   if (invalidReason !== null) {
-    const status = qualifyNlSwapIntent(false, true, 1, slippageBps, false);
-    if (status === "NlRejected") {
-      return { status: "rejected", reason: invalidReason };
-    }
+    qualifyNlSwapIntent(false, true, 1, 0, false);
+    return { status: "rejected", reason: invalidReason };
   }
 
   const shape = extractSwapShape(remaining);

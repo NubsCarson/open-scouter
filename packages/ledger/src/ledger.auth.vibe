@@ -1,0 +1,8 @@
+import { authenticated, type Sender } from "../gen/_machine.ts"
+import type * as LedgerSpec from "../gen/ledger.effect.vibe"
+
+export function authenticateLedgerSender<const By extends Parameters<typeof LedgerSpec.step>[2]>(
+  by: By,
+): Sender<By> {
+  return authenticated(by)
+}

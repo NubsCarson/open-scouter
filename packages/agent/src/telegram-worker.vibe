@@ -1,6 +1,10 @@
 // spec/agent/index.md, "Story: Isolate agent secrets, enforce sender authorization, and require receipts for memory writes"; spec/agent/index.md, "Bounded turn lifecycle, sender authorization, receipt gating, and crash recovery"
 import type { BridgeEventResponseDto } from "@open-scouter/core"
+import { Schema } from "effect"
 import * as AgentSpec from "../gen/agent.effect.vibe"
+
+const decodeSecretPairingInput = Schema.decodeUnknownSync(AgentSpec.Schemas.SecretPairingInput)
+const EMPTY_PAIRING_INPUT = decodeSecretPairingInput("")
 import {
   formatNlSwapResponse,
   formatPortfolioSnapshot,
@@ -198,9 +202,14 @@ interface WorkerInternals {
   getState(chatId: number): AgentSpec.AgentState
   stepMachine(chatId: number, event: AgentSpec.Event, by: AgentSpec.Actor): AgentSpec.AgentStep
   drainDeliveries(chatId: number): AgentSpec.AgentState
+  recoverTurn(chatId: number): void
+  evictIdleStates(): void
   refreshPairing(): Promise<void>
   reportError(scope: string, error: unknown): void
 }
+
+const MAX_TRACKED_CHATS = 512
+const PAIRING_REJECTION_RE = /\b(?:invalid|expired|rejected|denied|already|failed|unauthorized|unpaired)\b/i
 
 const LOGIN_CALLBACK_RE = /^(sca|scd):([A-Za-z0-9_-]{16,128})$/
 const STATUS_COMMAND_RE = /^\/status\s+([0-9a-f]{32})$/
@@ -320,18 +329,21 @@ async function handleLinkCommand(
     return { handled: false, kind: "ignored", modelCalled: false }
   }
   if (!ctx.pairedPeerId) {
+    let bridgeAccepted: boolean
     try {
-      await ctx.options.bridgeClient.sendBridgeEvent({
+      const bridgeRes = await ctx.options.bridgeClient.sendBridgeEvent({
         channel: "telegram",
         conversation: `${ctx.botId}:${candidate}`,
         eventId: String(message.message_id),
         text: rawText,
       })
+      bridgeAccepted = !PAIRING_REJECTION_RE.test(bridgeRes.text ?? "")
     } catch (err) {
       ctx.reportError("open-scouter-telegram:pairing", err)
+      return { handled: false, kind: "ignored", modelCalled: false }
     }
     await ctx.refreshPairing()
-    if (!ctx.options.pairingSource) {
+    if (!ctx.options.pairingSource && bridgeAccepted) {
       ctx.pairedPeerId = candidate
       ctx.firstPairedMessageId = message.message_id
     }
@@ -347,31 +359,36 @@ async function handleLinkCommand(
       role: "SenderOwnerDm",
       isPhoto: false,
       isPairingCmd: true,
-      rawPairing: pairingCode,
+      rawPairing: decodeSecretPairingInput(pairingCode),
       wantWrite: false,
       wantStream: false,
     },
     "Person",
   )
-  const replyText = "Paired with the local Open Scouter review app."
-  ctx.stepMachine(chatId, { type: "executeAction", kind: "ActionReply" }, "Agent")
-  await ctx.options.transport.sendMessage(chatId, replyText, {
-    replyToMessageId: message.message_id,
-  })
-  const finalState = ctx.drainDeliveries(chatId)
-  return {
-    handled: true,
-    kind: "link",
-    replyText,
-    modelCalled: false,
-    machineState: finalState,
-    modelSeen: AgentSpec.modelSeen(finalState),
+  try {
+    const replyText = "Paired with the local Open Scouter review app."
+    ctx.stepMachine(chatId, { type: "executeAction", kind: "ActionReply" }, "Agent")
+    await ctx.options.transport.sendMessage(chatId, replyText, {
+      replyToMessageId: message.message_id,
+    })
+    const finalState = ctx.drainDeliveries(chatId)
+    return {
+      handled: true,
+      kind: "link",
+      replyText,
+      modelCalled: false,
+      machineState: finalState,
+      modelSeen: AgentSpec.modelSeen(finalState),
+    }
+  } finally {
+    ctx.recoverTurn(chatId)
   }
 }
 
 async function handleResearchCommand(
   ctx: WorkerInternals,
   message: TelegramIncomingMessage,
+  candidate: string,
   isOwnerDm: boolean,
   trimmedText: string,
 ): Promise<TelegramTurnOutcome | null> {
@@ -395,63 +412,74 @@ async function handleResearchCommand(
         role: senderRole,
         isPhoto: false,
         isPairingCmd: false,
-        rawPairing: "",
+        rawPairing: EMPTY_PAIRING_INPUT,
         wantWrite: false,
         wantStream: false,
       },
       "Person",
     )
-    let replyText: string
     try {
-      const protoMatch = PROTOCOL_PREFIX_RE.exec(queryArg)
-      if (protoMatch?.[1]) {
-        if (!ctx.options.bridgeClient.getProtocolTvl) {
-          replyText = "Market research protocol lookup is unavailable."
-        } else {
-          const snapshot = await ctx.options.bridgeClient.getProtocolTvl(protoMatch[1])
-          replyText = formatProtocolTvlSnapshot(snapshot, ctx.knownSecrets)
-        }
-      } else if (ctx.options.bridgeClient.getTokenSnapshot) {
-        try {
-          const tokenSnapshot = await ctx.options.bridgeClient.getTokenSnapshot(queryArg)
-          replyText = formatTokenSnapshot(tokenSnapshot, ctx.knownSecrets)
-        } catch (tokenErr) {
-          if (ctx.options.bridgeClient.getProtocolTvl) {
-            const protoSnapshot = await ctx.options.bridgeClient.getProtocolTvl(queryArg)
-            replyText = formatProtocolTvlSnapshot(protoSnapshot, ctx.knownSecrets)
+      let replyText: string
+      try {
+        const protoMatch = PROTOCOL_PREFIX_RE.exec(queryArg)
+        if (protoMatch?.[1]) {
+          if (!ctx.options.bridgeClient.getProtocolTvl) {
+            replyText = "Market research protocol lookup is unavailable."
           } else {
-            ctx.reportError("open-scouter:market", tokenErr)
-            replyText = "Market lookup unavailable right now."
+            const snapshot = await ctx.options.bridgeClient.getProtocolTvl(protoMatch[1])
+            replyText = formatProtocolTvlSnapshot(snapshot, ctx.knownSecrets)
           }
+        } else if (ctx.options.bridgeClient.getTokenSnapshot) {
+          try {
+            const tokenSnapshot = await ctx.options.bridgeClient.getTokenSnapshot(queryArg)
+            replyText = formatTokenSnapshot(tokenSnapshot, ctx.knownSecrets)
+          } catch (tokenErr) {
+            if (ctx.options.bridgeClient.getProtocolTvl) {
+              const protoSnapshot = await ctx.options.bridgeClient.getProtocolTvl(queryArg)
+              replyText = formatProtocolTvlSnapshot(protoSnapshot, ctx.knownSecrets)
+            } else {
+              ctx.reportError("open-scouter:market", tokenErr)
+              replyText = "Market lookup unavailable right now."
+            }
+          }
+        } else if (ctx.options.bridgeClient.getProtocolTvl) {
+          const protoSnapshot = await ctx.options.bridgeClient.getProtocolTvl(queryArg)
+          replyText = formatProtocolTvlSnapshot(protoSnapshot, ctx.knownSecrets)
+        } else {
+          replyText = "Market research lookup is unavailable."
         }
-      } else if (ctx.options.bridgeClient.getProtocolTvl) {
-        const protoSnapshot = await ctx.options.bridgeClient.getProtocolTvl(queryArg)
-        replyText = formatProtocolTvlSnapshot(protoSnapshot, ctx.knownSecrets)
-      } else {
-        replyText = "Market research lookup is unavailable."
+      } catch (err) {
+        ctx.reportError("open-scouter:market", err)
+        replyText = "Market lookup failed. Try a Solana token symbol/mint or /price protocol <slug>."
       }
-    } catch (err) {
-      ctx.reportError("open-scouter:market", err)
-      replyText = "Market lookup failed. Try a Solana token symbol/mint or /price protocol <slug>."
-    }
-    ctx.stepMachine(chatId, { type: "executeAction", kind: "ActionMarketRead" }, "Agent")
-    ctx.stepMachine(chatId, { type: "executeAction", kind: "ActionReply" }, "Agent")
-    await ctx.options.transport.sendMessage(chatId, replyText, {
-      replyToMessageId: message.message_id,
-    })
-    const finalState = ctx.drainDeliveries(chatId)
-    return {
-      handled: true,
-      kind: "market_research",
-      replyText,
-      modelCalled: false,
-      machineState: finalState,
-      modelSeen: AgentSpec.modelSeen(finalState),
+      ctx.stepMachine(chatId, { type: "executeAction", kind: "ActionMarketRead" }, "Agent")
+      ctx.stepMachine(chatId, { type: "executeAction", kind: "ActionReply" }, "Agent")
+      await ctx.options.transport.sendMessage(chatId, replyText, {
+        replyToMessageId: message.message_id,
+      })
+      const finalState = ctx.drainDeliveries(chatId)
+      return {
+        handled: true,
+        kind: "market_research",
+        replyText,
+        modelCalled: false,
+        machineState: finalState,
+        modelSeen: AgentSpec.modelSeen(finalState),
+      }
+    } finally {
+      ctx.recoverTurn(chatId)
     }
   }
 
   const portfolioMatch = PORTFOLIO_COMMAND_RE.exec(trimmedText)
   if (portfolioMatch) {
+    if (ctx.pairedPeerId !== candidate) {
+      const replyText = "Link a browser wallet in Open Scouter before checking /portfolio."
+      await ctx.options.transport.sendMessage(chatId, replyText, {
+        replyToMessageId: message.message_id,
+      })
+      return { handled: true, kind: "portfolio", replyText, modelCalled: false }
+    }
     ctx.stepMachine(
       chatId,
       {
@@ -459,38 +487,46 @@ async function handleResearchCommand(
         role: senderRole,
         isPhoto: false,
         isPairingCmd: false,
-        rawPairing: "",
+        rawPairing: EMPTY_PAIRING_INPUT,
         wantWrite: false,
         wantStream: false,
       },
       "Person",
     )
-    let replyText: string
-    if (!ctx.options.bridgeClient.getPortfolioSnapshot) {
-      replyText = "Portfolio lookup is unavailable."
-    } else {
-      try {
-        const mode = portfolioMatch[1] === "live-rpc" ? "live-rpc" : "offline-fixture"
-        const snapshot = await ctx.options.bridgeClient.getPortfolioSnapshot({ mode })
-        replyText = formatPortfolioSnapshot(snapshot, ctx.knownSecrets)
-      } catch (err) {
-        ctx.reportError("open-scouter:portfolio", err)
-        replyText = "Portfolio lookup failed right now."
+    try {
+      let replyText: string
+      if (!ctx.options.bridgeClient.getPortfolioSnapshot) {
+        replyText = "Portfolio lookup is unavailable."
+      } else {
+        try {
+          const mode = portfolioMatch[1] === "live-rpc" ? "live-rpc" : "offline-fixture"
+          const snapshot = await ctx.options.bridgeClient.getPortfolioSnapshot({
+            channel: "telegram",
+            conversation: `${ctx.botId}:${candidate}`,
+            mode,
+          })
+          replyText = formatPortfolioSnapshot(snapshot, ctx.knownSecrets)
+        } catch (err) {
+          ctx.reportError("open-scouter:portfolio", err)
+          replyText = "Portfolio lookup failed right now."
+        }
       }
-    }
-    ctx.stepMachine(chatId, { type: "executeAction", kind: "ActionPortfolioRead" }, "Agent")
-    ctx.stepMachine(chatId, { type: "executeAction", kind: "ActionReply" }, "Agent")
-    await ctx.options.transport.sendMessage(chatId, replyText, {
-      replyToMessageId: message.message_id,
-    })
-    const finalState = ctx.drainDeliveries(chatId)
-    return {
-      handled: true,
-      kind: "portfolio",
-      replyText,
-      modelCalled: false,
-      machineState: finalState,
-      modelSeen: AgentSpec.modelSeen(finalState),
+      ctx.stepMachine(chatId, { type: "executeAction", kind: "ActionPortfolioRead" }, "Agent")
+      ctx.stepMachine(chatId, { type: "executeAction", kind: "ActionReply" }, "Agent")
+      await ctx.options.transport.sendMessage(chatId, replyText, {
+        replyToMessageId: message.message_id,
+      })
+      const finalState = ctx.drainDeliveries(chatId)
+      return {
+        handled: true,
+        kind: "portfolio",
+        replyText,
+        modelCalled: false,
+        machineState: finalState,
+        modelSeen: AgentSpec.modelSeen(finalState),
+      }
+    } finally {
+      ctx.recoverTurn(chatId)
     }
   }
 
@@ -521,69 +557,96 @@ async function handleQuoteOrStatusCommand(
         role: "SenderOwnerDm",
         isPhoto: false,
         isPairingCmd: false,
-        rawPairing: "",
+        rawPairing: EMPTY_PAIRING_INPUT,
         wantWrite: false,
         wantStream: false,
       },
       "Person",
     )
 
-    if (nlArg.length > 0 && ctx.options.bridgeClient.createNlSwapPlan) {
-      const nlResponse = await ctx.options.bridgeClient.createNlSwapPlan({
-        text: nlArg,
-        mode: "offline-fixture",
-      })
-      const formatted = formatNlSwapResponse(nlResponse, ctx.options.reviewOrigin, ctx.knownSecrets)
-      if (formatted.status === "ready" && formatted.planId) {
+    try {
+      if (nlArg.length > 0 && ctx.options.bridgeClient.createNlSwapPlan) {
+        let replyText: string
+        let proposed = false
+        try {
+          const nlResponse = await ctx.options.bridgeClient.createNlSwapPlan({
+            text: nlArg,
+            mode: "offline-fixture",
+            channel: "telegram",
+            conversation: `${ctx.botId}:${candidate}`,
+          })
+          const formatted = formatNlSwapResponse(nlResponse, ctx.options.reviewOrigin, ctx.knownSecrets)
+          replyText = formatted.text
+          proposed = formatted.status === "ready" && Boolean(formatted.planId)
+        } catch (err) {
+          ctx.reportError("open-scouter:quote", err)
+          replyText = "Swap quote unavailable right now."
+        }
+        if (proposed) {
+          ctx.stepMachine(chatId, { type: "executeAction", kind: "ActionProposeQuote" }, "Agent")
+          ctx.stepMachine(chatId, { type: "finishTurn" }, "Agent")
+        } else {
+          ctx.stepMachine(chatId, { type: "executeAction", kind: "ActionReply" }, "Agent")
+        }
+        await ctx.options.transport.sendMessage(chatId, replyText, {
+          replyToMessageId: message.message_id,
+        })
+        const finalState = ctx.drainDeliveries(chatId)
+        return {
+          handled: true,
+          kind: "quote",
+          replyText,
+          modelCalled: false,
+          machineState: finalState,
+          modelSeen: AgentSpec.modelSeen(finalState),
+        }
+      }
+
+      let replyText: string
+      let proposed = false
+      try {
+        const bridgeResult: BridgeEventResponseDto = await ctx.options.bridgeClient.sendBridgeEvent({
+          channel: "telegram",
+          conversation: `${ctx.botId}:${candidate}`,
+          eventId: String(message.message_id),
+          text: "/quote",
+        })
+        const approval = bridgeResult.plan_id
+          ? evaluateApprovalRequired(
+              { kind: "pending_approval", plan_id: bridgeResult.plan_id },
+              ctx.options.reviewOrigin,
+              ctx.knownSecrets,
+            )
+          : null
+        replyText = redactSecrets(
+          bridgeResult.text ?? approval?.text ?? "Quote unavailable.",
+          ctx.knownSecrets,
+        )
+        proposed = true
+      } catch (err) {
+        ctx.reportError("open-scouter:quote", err)
+        replyText = "Quote unavailable right now."
+      }
+      if (proposed) {
         ctx.stepMachine(chatId, { type: "executeAction", kind: "ActionProposeQuote" }, "Agent")
         ctx.stepMachine(chatId, { type: "finishTurn" }, "Agent")
       } else {
         ctx.stepMachine(chatId, { type: "executeAction", kind: "ActionReply" }, "Agent")
       }
-      await ctx.options.transport.sendMessage(chatId, formatted.text, {
+      await ctx.options.transport.sendMessage(chatId, replyText, {
         replyToMessageId: message.message_id,
       })
       const finalState = ctx.drainDeliveries(chatId)
       return {
         handled: true,
         kind: "quote",
-        replyText: formatted.text,
+        replyText,
         modelCalled: false,
         machineState: finalState,
         modelSeen: AgentSpec.modelSeen(finalState),
       }
-    }
-
-    const bridgeResult: BridgeEventResponseDto = await ctx.options.bridgeClient.sendBridgeEvent({
-      channel: "telegram",
-      conversation: `${ctx.botId}:${candidate}`,
-      eventId: String(message.message_id),
-      text: "/quote",
-    })
-    const approval = bridgeResult.plan_id
-      ? evaluateApprovalRequired(
-          { kind: "pending_approval", plan_id: bridgeResult.plan_id },
-          ctx.options.reviewOrigin,
-          ctx.knownSecrets,
-        )
-      : null
-    const replyText = redactSecrets(
-      bridgeResult.text ?? approval?.text ?? "Quote unavailable.",
-      ctx.knownSecrets,
-    )
-    ctx.stepMachine(chatId, { type: "executeAction", kind: "ActionProposeQuote" }, "Agent")
-    ctx.stepMachine(chatId, { type: "finishTurn" }, "Agent")
-    await ctx.options.transport.sendMessage(chatId, replyText, {
-      replyToMessageId: message.message_id,
-    })
-    const finalState = ctx.drainDeliveries(chatId)
-    return {
-      handled: true,
-      kind: "quote",
-      replyText,
-      modelCalled: false,
-      machineState: finalState,
-      modelSeen: AgentSpec.modelSeen(finalState),
+    } finally {
+      ctx.recoverTurn(chatId)
     }
   }
 
@@ -603,32 +666,48 @@ async function handleQuoteOrStatusCommand(
         role: "SenderOwnerDm",
         isPhoto: false,
         isPairingCmd: false,
-        rawPairing: "",
+        rawPairing: EMPTY_PAIRING_INPUT,
         wantWrite: false,
         wantStream: false,
       },
       "Person",
     )
-    const bridgeResult = await ctx.options.bridgeClient.sendBridgeEvent({
-      channel: "telegram",
-      conversation: `${ctx.botId}:${candidate}`,
-      eventId: String(message.message_id),
-      text: `/status ${statusMatch[1]}`,
-    })
-    const replyText = redactSecrets(bridgeResult.text ?? "Status unavailable.", ctx.knownSecrets)
-    ctx.stepMachine(chatId, { type: "executeAction", kind: "ActionCheckStatus" }, "Agent")
-    ctx.stepMachine(chatId, { type: "finishTurn" }, "Agent")
-    await ctx.options.transport.sendMessage(chatId, replyText, {
-      replyToMessageId: message.message_id,
-    })
-    const finalState = ctx.drainDeliveries(chatId)
-    return {
-      handled: true,
-      kind: "status",
-      replyText,
-      modelCalled: false,
-      machineState: finalState,
-      modelSeen: AgentSpec.modelSeen(finalState),
+    try {
+      let replyText: string
+      let checked = false
+      try {
+        const bridgeResult = await ctx.options.bridgeClient.sendBridgeEvent({
+          channel: "telegram",
+          conversation: `${ctx.botId}:${candidate}`,
+          eventId: String(message.message_id),
+          text: `/status ${statusMatch[1]}`,
+        })
+        replyText = redactSecrets(bridgeResult.text ?? "Status unavailable.", ctx.knownSecrets)
+        checked = true
+      } catch (err) {
+        ctx.reportError("open-scouter:status", err)
+        replyText = "Status unavailable right now."
+      }
+      if (checked) {
+        ctx.stepMachine(chatId, { type: "executeAction", kind: "ActionCheckStatus" }, "Agent")
+        ctx.stepMachine(chatId, { type: "finishTurn" }, "Agent")
+      } else {
+        ctx.stepMachine(chatId, { type: "executeAction", kind: "ActionReply" }, "Agent")
+      }
+      await ctx.options.transport.sendMessage(chatId, replyText, {
+        replyToMessageId: message.message_id,
+      })
+      const finalState = ctx.drainDeliveries(chatId)
+      return {
+        handled: true,
+        kind: "status",
+        replyText,
+        modelCalled: false,
+        machineState: finalState,
+        modelSeen: AgentSpec.modelSeen(finalState),
+      }
+    } finally {
+      ctx.recoverTurn(chatId)
     }
   }
   return null
@@ -681,7 +760,7 @@ async function handlePhotoTurn(
       role: isOwnerDm ? "SenderOwnerDm" : "SenderUser",
       isPhoto: true,
       isPairingCmd: false,
-      rawPairing: "",
+      rawPairing: EMPTY_PAIRING_INPUT,
       wantWrite: false,
       wantStream: false,
     },
@@ -737,7 +816,7 @@ async function handleTextTurn(
       role: senderRole,
       isPhoto: false,
       isPairingCmd: false,
-      rawPairing: "",
+      rawPairing: EMPTY_PAIRING_INPUT,
       wantWrite,
       wantStream: streamEligible,
     },
@@ -929,6 +1008,138 @@ async function completeMemoryWriteTurn(
   }
 }
 
+async function handlePrivateMessage(
+  ctx: WorkerInternals,
+  message: TelegramIncomingMessage,
+  candidate: string,
+  turnKey: string,
+): Promise<TelegramTurnOutcome> {
+  const { options } = ctx
+  const chat = message.chat
+  const from = message.from
+  if (ctx.activeTurns.has(turnKey)) {
+    return { handled: false, kind: "ignored", modelCalled: false }
+  }
+  await ctx.refreshPairing()
+  const trimmedText = (message.text ?? "").trim()
+  const forwardedOrBot = message.forward_origin !== undefined || message.via_bot !== undefined
+
+  if (trimmedText === "/login") {
+    return handleLoginCommand(ctx, message, candidate, forwardedOrBot)
+  }
+
+  const pairing = sanitizePairingCommand(trimmedText)
+  if (pairing.isPairingCmd) {
+    return handleLinkCommand(ctx, message, candidate, trimmedText, pairing.code ?? "", forwardedOrBot)
+  }
+
+  if (trimmedText === "/start") {
+    if (!options.sharedMode && ctx.pairedPeerId && ctx.pairedPeerId !== candidate) {
+      return { handled: false, kind: "ignored", modelCalled: false }
+    }
+    if (options.accountAdmitter) {
+      await options.accountAdmitter.admitPersonalAccount({
+        telegramId: candidate,
+        displayName: from?.first_name ?? "Telegram user",
+        ...(from?.username ? { username: from.username } : {}),
+      })
+    }
+    const replyText =
+      "Hey! You can chat here right away. Use /login for your account, /price or /portfolio for read-only market research, or /quote for an offline swap review. Wallet pairing is only needed for the swap review."
+    await options.transport.sendMessage(chat.id, replyText, {
+      replyToMessageId: message.message_id,
+    })
+    return { handled: true, kind: "start", replyText, modelCalled: false }
+  }
+
+  if (ctx.pairedPeerId === candidate && message.message_id < ctx.firstPairedMessageId) {
+    return { handled: false, kind: "ignored", modelCalled: false }
+  }
+  if (!options.sharedMode && (!ctx.pairedPeerId || ctx.pairedPeerId !== candidate)) {
+    return { handled: false, kind: "ignored", modelCalled: false }
+  }
+
+  const isOwnerDm = ctx.pairedPeerId === candidate
+  const researchOutcome = await handleResearchCommand(
+    ctx,
+    message,
+    candidate,
+    isOwnerDm,
+    trimmedText,
+  )
+  if (researchOutcome) return researchOutcome
+
+  const bridgeOutcome = await handleQuoteOrStatusCommand(ctx, message, candidate, trimmedText)
+  if (bridgeOutcome) return bridgeOutcome
+
+  const photoAttachment =
+    message.photo?.[message.photo.length - 1] ??
+    (message.document && ALLOWED_PHOTO_MIME_RE.test(message.document.mime_type ?? "")
+      ? message.document
+      : undefined)
+
+  if (!photoAttachment && trimmedText.startsWith("/")) {
+    const replyText = options.sharedMode
+      ? "Use /login for your account, /price <token>, /portfolio, /quote [nl swap], or /status <action-id>."
+      : "Use /price <token>, /portfolio, /quote [nl swap], or /status <action-id>."
+    await options.transport.sendMessage(chat.id, replyText, {
+      replyToMessageId: message.message_id,
+    })
+    return { handled: true, kind: "help", replyText, modelCalled: false }
+  }
+
+  const effectiveText = photoAttachment
+    ? (message.caption?.trim() || "Describe this photo.")
+    : trimmedText
+  if (!effectiveText) return { handled: false, kind: "ignored", modelCalled: false }
+
+  const abort = new AbortController()
+  ctx.activeTurns.set(turnKey, abort)
+  const draft = createTelegramDraft(
+    {
+      send: (replyText) =>
+        options.transport.sendMessage(chat.id, replyText, {
+          replyToMessageId: message.message_id,
+        }),
+      edit: (id, replyText) => options.transport.editMessageText(chat.id, id, replyText),
+    },
+    abort.signal,
+    {
+      ...(options.draftThrottleMs !== undefined ? { throttleMs: options.draftThrottleMs } : {}),
+      onPreviewEmitted: () => {
+        ctx.stepMachine(chat.id, { type: "emitStreamPreview" }, "Agent")
+      },
+    },
+  )
+
+  try {
+    if (photoAttachment) {
+      return await handlePhotoTurn(
+        ctx,
+        message,
+        isOwnerDm,
+        photoAttachment.file_id,
+        effectiveText,
+        draft,
+        abort.signal,
+      )
+    }
+    return await handleTextTurn(
+      ctx,
+      message,
+      candidate,
+      isOwnerDm,
+      effectiveText,
+      draft,
+      abort.signal,
+    )
+  } finally {
+    ctx.activeTurns.delete(turnKey)
+    ctx.recoverTurn(chat.id)
+    await draft.dispose("The reply ended before it could be sent.").catch(() => {})
+  }
+}
+
 export function createTelegrafBot(options: {
   readonly botToken: string
   readonly apiRoot?: string
@@ -946,6 +1157,23 @@ export function createTelegramWorker(options: TelegramWorkerOptions): TelegramWo
   const lockPath = joinStatePath(options.stateDir, "telegram-poller.lock")
   let lockHandle: StateLockHandle | undefined
   let acceptAfterSeconds = options.acceptAfterSeconds ?? Math.floor(Date.now() / 1000)
+  const chatQueues = new Map<number, Promise<void>>()
+
+  function enqueueChatTask<T>(chatId: number, task: () => Promise<T>): Promise<T> {
+    const prior = chatQueues.get(chatId) ?? Promise.resolve()
+    const run = prior.catch(() => {}).then(task)
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    chatQueues.set(chatId, tail)
+    void tail.finally(() => {
+      if (chatQueues.get(chatId) === tail) {
+        chatQueues.delete(chatId)
+      }
+    })
+    return run
+  }
 
   const ctx: WorkerInternals = {
     botId,
@@ -964,6 +1192,7 @@ export function createTelegramWorker(options: TelegramWorkerOptions): TelegramWo
         return { state: current, out: [] }
       }
       const stepped = AgentSpec.step(current, event, by)
+      this.states.delete(chatId)
       this.states.set(chatId, stepped.state)
       return stepped
     },
@@ -973,9 +1202,32 @@ export function createTelegramWorker(options: TelegramWorkerOptions): TelegramWo
         const nextDelivery = state.delivered + 1
         if (!AgentSpec.canAcknowledgeDelivery(state, nextDelivery, "World")) break
         state = AgentSpec.acknowledgeDelivery(state, nextDelivery, "World").state
+        this.states.delete(chatId)
         this.states.set(chatId, state)
       }
       return state
+    },
+    recoverTurn(chatId: number): void {
+      const state = this.getState(chatId)
+      if (state.phase === "TurnPlanning") {
+        this.stepMachine(chatId, { type: "finishTurn" }, "Agent")
+        if (this.getState(chatId).phase === "TurnPlanning") {
+          this.stepMachine(chatId, { type: "restartWorker" }, "World")
+        }
+      }
+      this.drainDeliveries(chatId)
+      this.evictIdleStates()
+    },
+    evictIdleStates(): void {
+      if (!this.options.sharedMode || this.states.size <= MAX_TRACKED_CHATS) return
+      const pairedId = this.pairedPeerId ? Number(this.pairedPeerId) : Number.NaN
+      for (const [id, state] of this.states.entries()) {
+        if (this.states.size <= MAX_TRACKED_CHATS) break
+        if (id === pairedId) continue
+        if (state.phase === "TurnIdle" || state.phase === "TurnDone") {
+          this.states.delete(id)
+        }
+      }
     },
     async refreshPairing(): Promise<void> {
       if (!this.options.pairingSource) return
@@ -997,19 +1249,28 @@ export function createTelegramWorker(options: TelegramWorkerOptions): TelegramWo
       return acceptAfterSeconds
     },
     async start(): Promise<void> {
-      lockHandle = await acquireStateLock(lockPath)
-      acceptAfterSeconds = await loadOrInitActivationWatermark(
-        options.stateDir,
-        options.acceptAfterSeconds,
-      )
-      await ctx.refreshPairing()
+      const acquired = await acquireStateLock(lockPath)
+      lockHandle = acquired
+      try {
+        acceptAfterSeconds = await loadOrInitActivationWatermark(
+          options.stateDir,
+          options.acceptAfterSeconds,
+        )
+        await ctx.refreshPairing()
+      } catch (err) {
+        await acquired.release().catch(() => {})
+        if (lockHandle === acquired) {
+          lockHandle = undefined
+        }
+        throw err
+      }
     },
     async stop(): Promise<void> {
       for (const controller of ctx.activeTurns.values()) {
         controller.abort()
       }
       ctx.activeTurns.clear()
-      for (const chatId of ctx.states.keys()) {
+      for (const chatId of [...ctx.states.keys()]) {
         ctx.stepMachine(chatId, { type: "restartWorker" }, "World")
       }
       await lockHandle?.release()
@@ -1049,117 +1310,9 @@ export function createTelegramWorker(options: TelegramWorkerOptions): TelegramWo
         return { handled: false, kind: "ignored", modelCalled: false }
       }
 
-      await ctx.refreshPairing()
-      const trimmedText = (message.text ?? "").trim()
-      const forwardedOrBot = message.forward_origin !== undefined || message.via_bot !== undefined
-
-      if (trimmedText === "/login") {
-        return handleLoginCommand(ctx, message, candidate, forwardedOrBot)
-      }
-
-      const pairing = sanitizePairingCommand(trimmedText)
-      if (pairing.isPairingCmd) {
-        return handleLinkCommand(ctx, message, candidate, trimmedText, pairing.code ?? "", forwardedOrBot)
-      }
-
-      if (trimmedText === "/start") {
-        if (!options.sharedMode && ctx.pairedPeerId && ctx.pairedPeerId !== candidate) {
-          return { handled: false, kind: "ignored", modelCalled: false }
-        }
-        if (options.accountAdmitter) {
-          await options.accountAdmitter.admitPersonalAccount({
-            telegramId: candidate,
-            displayName: from.first_name ?? "Telegram user",
-            ...(from.username ? { username: from.username } : {}),
-          })
-        }
-        const replyText =
-          "Hey! You can chat here right away. Use /login for your account, /price or /portfolio for read-only market research, or /quote for an offline swap review. Wallet pairing is only needed for the swap review."
-        await options.transport.sendMessage(chat.id, replyText, {
-          replyToMessageId: message.message_id,
-        })
-        return { handled: true, kind: "start", replyText, modelCalled: false }
-      }
-
-      if (ctx.pairedPeerId === candidate && message.message_id < ctx.firstPairedMessageId) {
-        return { handled: false, kind: "ignored", modelCalled: false }
-      }
-      if (!options.sharedMode && (!ctx.pairedPeerId || ctx.pairedPeerId !== candidate)) {
-        return { handled: false, kind: "ignored", modelCalled: false }
-      }
-
-      const isOwnerDm = ctx.pairedPeerId === candidate || (!ctx.pairedPeerId && !options.sharedMode)
-      const researchOutcome = await handleResearchCommand(ctx, message, isOwnerDm, trimmedText)
-      if (researchOutcome) return researchOutcome
-
-      const bridgeOutcome = await handleQuoteOrStatusCommand(ctx, message, candidate, trimmedText)
-      if (bridgeOutcome) return bridgeOutcome
-
-      const photoAttachment =
-        message.photo?.[message.photo.length - 1] ??
-        (message.document && ALLOWED_PHOTO_MIME_RE.test(message.document.mime_type ?? "")
-          ? message.document
-          : undefined)
-
-      if (!photoAttachment && trimmedText.startsWith("/")) {
-        const replyText = options.sharedMode
-          ? "Use /login for your account, /price <token>, /portfolio, /quote [nl swap], or /status <action-id>."
-          : "Use /price <token>, /portfolio, /quote [nl swap], or /status <action-id>."
-        await options.transport.sendMessage(chat.id, replyText, {
-          replyToMessageId: message.message_id,
-        })
-        return { handled: true, kind: "help", replyText, modelCalled: false }
-      }
-
-      const effectiveText = photoAttachment
-        ? (message.caption?.trim() || "Describe this photo.")
-        : trimmedText
-      if (!effectiveText) return { handled: false, kind: "ignored", modelCalled: false }
-
-      const abort = new AbortController()
-      ctx.activeTurns.set(turnKey, abort)
-      const draft = createTelegramDraft(
-        {
-          send: (replyText) =>
-            options.transport.sendMessage(chat.id, replyText, {
-              replyToMessageId: message.message_id,
-            }),
-          edit: (id, replyText) => options.transport.editMessageText(chat.id, id, replyText),
-        },
-        abort.signal,
-        {
-          ...(options.draftThrottleMs !== undefined ? { throttleMs: options.draftThrottleMs } : {}),
-          onPreviewEmitted: () => {
-            ctx.stepMachine(chat.id, { type: "emitStreamPreview" }, "Agent")
-          },
-        },
+      return enqueueChatTask(chat.id, () =>
+        handlePrivateMessage(ctx, message, candidate, turnKey),
       )
-
-      try {
-        if (photoAttachment) {
-          return await handlePhotoTurn(
-            ctx,
-            message,
-            isOwnerDm,
-            photoAttachment.file_id,
-            effectiveText,
-            draft,
-            abort.signal,
-          )
-        }
-        return await handleTextTurn(
-          ctx,
-          message,
-          candidate,
-          isOwnerDm,
-          effectiveText,
-          draft,
-          abort.signal,
-        )
-      } finally {
-        ctx.activeTurns.delete(turnKey)
-        await draft.dispose("The reply ended before it could be sent.").catch(() => {})
-      }
     },
   }
 }

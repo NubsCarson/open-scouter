@@ -7,6 +7,9 @@ export interface LoginCheckpointCardProps {
   readonly hasPendingLinkToken: boolean;
   readonly accountCode: string | null;
   readonly account: AccountInfoDto | null;
+  readonly canBeginLogin: boolean;
+  readonly canCompleteLogin: boolean;
+  readonly canSignOut: boolean;
   readonly busy: boolean;
   readonly onBeginTelegramLogin: () => void;
   readonly onCheckTelegramApproval: () => void;
@@ -18,6 +21,9 @@ export function LoginCheckpointCard({
   hasPendingLinkToken,
   accountCode,
   account,
+  canBeginLogin,
+  canCompleteLogin,
+  canSignOut,
   busy,
   onBeginTelegramLogin,
   onCheckTelegramApproval,
@@ -38,27 +44,24 @@ export function LoginCheckpointCard({
       <section aria-label="Telegram sign-in confirmation" className="mb-8 rounded-xl border border-border bg-card p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-base font-semibold text-foreground">Confirm Telegram Sign-In</h2>
-          <Badge variant="outline">Awaiting Telegram Approval</Badge>
+          <Badge variant="outline">Awaiting Approval</Badge>
         </div>
         <p className="mt-2 text-sm text-muted-foreground">
           Match this 6-digit code in Telegram to finish binding this browser session. Zero auth cookies are set.
         </p>
         <div className="mt-4 inline-flex rounded-lg border border-border bg-background px-4 py-2.5">
-          <output aria-label="Telegram confirmation code" className="font-mono text-3xl font-semibold tracking-widest tabular-nums text-foreground">
+          <output
+            aria-label="Telegram confirmation code"
+            className="font-mono text-3xl font-semibold tracking-widest tabular-nums text-foreground"
+          >
             {displayedCode}
           </output>
         </div>
         <div className="mt-4 flex flex-wrap items-center gap-2.5">
-          <Button type="button" disabled={busy || specState.approvalInFlight} onClick={onCheckTelegramApproval}>
+          <Button type="button" disabled={busy || !canCompleteLogin} onClick={onCheckTelegramApproval}>
             Check Telegram approval
           </Button>
-          <Button
-            type="button"
-            variant="outline"
-            className="text-foreground"
-            disabled={busy || specState.approvalInFlight}
-            onClick={onSignOutAccount}
-          >
+          <Button type="button" variant="outline" disabled={busy || !canSignOut} onClick={onSignOutAccount}>
             Cancel
           </Button>
         </div>
@@ -76,14 +79,7 @@ export function LoginCheckpointCard({
             <Badge variant="default">Free local mode</Badge>
             <Badge variant="outline">Funding disabled</Badge>
           </div>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="text-foreground"
-            disabled={busy || specState.approvalInFlight}
-            onClick={onSignOutAccount}
-          >
+          <Button type="button" variant="outline" size="sm" disabled={busy || !canSignOut} onClick={onSignOutAccount}>
             Sign out of this browser
           </Button>
         </div>
@@ -93,15 +89,12 @@ export function LoginCheckpointCard({
 
   return (
     <section aria-label="Telegram login link captured" className="mb-8 rounded-xl border border-border bg-card p-5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-base font-semibold text-foreground">Telegram /login Link Ready</h2>
-        <Badge variant="outline">Fragment Stripped</Badge>
-      </div>
+      <h2 className="text-base font-semibold text-foreground">Telegram /login Link Ready</h2>
       <p className="mt-2 text-sm text-muted-foreground">
-        Your single-use Telegram login token was stripped from the URL bar. Generate your 6-digit code to confirm sign-in.
+        Single-use login token captured and removed from the URL. Send your 6-digit confirmation code to Telegram.
       </p>
       <div className="mt-4">
-        <Button type="button" disabled={busy || specState.approvalInFlight} onClick={onBeginTelegramLogin}>
+        <Button type="button" disabled={busy || !canBeginLogin} onClick={onBeginTelegramLogin}>
           Send 6-digit code to Telegram
         </Button>
       </div>

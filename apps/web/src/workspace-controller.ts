@@ -44,6 +44,8 @@ import {
   type ControllerVault,
 } from "./workspace-actions.ts";
 
+const FIXTURE_PROBE_TIMEOUT_MS = 2_000;
+
 export type ConnectionMode = "local" | "live";
 
 export interface DigestVerificationState {
@@ -253,7 +255,7 @@ export function createWorkspaceController(options: WorkspaceControllerOptions = 
     vault.pendingLogin?.expiresAt ?? null,
   );
   const listeners = new Set<() => void>();
-  let probedOnce = false;
+  let bootstrapPromise: Promise<void> | null = null;
 
   const emitDetails = (updater: (prev: WorkspaceDetails) => WorkspaceDetails) => {
     const next = updater(details);
@@ -274,40 +276,11 @@ export function createWorkspaceController(options: WorkspaceControllerOptions = 
     return Exit.isSuccess(exit) ? "accepted" : "refused";
   };
 
-  const withBusy = async (work: () => Promise<void>): Promise<void> => {
-    if (details.busy) return;
-    emitDetails((prev) => ({ ...prev, busy: true }));
-    try {
-      await work();
-    } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : "Operation failed.";
-      emitDetails((prev) => ({ ...prev, notice: { kind: "destructive", message } }));
-    } finally {
-      emitDetails((prev) => ({ ...prev, busy: false }));
-    }
-  };
-
-  if (vault.pendingLogin) {
-    void sendEvent({ type: "startTelegramLogin", code: Number(vault.pendingLogin.code) });
-  }
-
-  const deps: ActionDeps = {
-    apiClient,
-    vault,
-    getDetails: () => details,
-    emitDetails,
-    sendEvent,
-    observeSpecState,
-    withBusy,
-  };
-
   const bootstrapLiveAndSession = async (): Promise<void> => {
-    if (probedOnce) return;
-    probedOnce = true;
     let isLive = false;
     if (enableLiveProbe && canRunBrowserNetworkProbe()) {
       try {
-        const fixture = await apiClient.getFixture();
+        const fixture = await apiClient.getFixture(FIXTURE_PROBE_TIMEOUT_MS);
         if (isLiveFixtureCandidate(fixture)) {
           isLive = true;
           emitDetails((prev) => ({ ...prev, connectionMode: "live", fixture }));
@@ -368,6 +341,41 @@ export function createWorkspaceController(options: WorkspaceControllerOptions = 
     }
   };
 
+  const ensureBootstrapped = (): Promise<void> => {
+    if (!bootstrapPromise) {
+      bootstrapPromise = bootstrapLiveAndSession();
+    }
+    return bootstrapPromise;
+  };
+
+  const withBusy = async (work: () => Promise<void>): Promise<void> => {
+    if (details.busy) return;
+    emitDetails((prev) => ({ ...prev, busy: true }));
+    try {
+      await ensureBootstrapped();
+      await work();
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : "Operation failed.";
+      emitDetails((prev) => ({ ...prev, notice: { kind: "destructive", message } }));
+    } finally {
+      emitDetails((prev) => ({ ...prev, busy: false }));
+    }
+  };
+
+  if (vault.pendingLogin) {
+    void sendEvent({ type: "startTelegramLogin", code: Number(vault.pendingLogin.code) });
+  }
+
+  const deps: ActionDeps = {
+    apiClient,
+    vault,
+    getDetails: () => details,
+    emitDetails,
+    sendEvent,
+    observeSpecState,
+    withBusy,
+  };
+
   const accountActions = createAccountActions(deps);
   const custodyActions = createCustodyActions(deps);
   const swapActions = createSwapActions(deps);
@@ -375,16 +383,26 @@ export function createWorkspaceController(options: WorkspaceControllerOptions = 
 
   const onHashChange = () => {
     const updated = captureAndStripBrowserEntry();
-    if (updated.linkToken) {
-      vault.capturedLinkToken = updated.linkToken;
-      clearPendingLogin();
-      vault.pendingLogin = null;
-      emitDetails((prev) => ({
-        ...prev,
-        hasPendingLinkToken: true,
-        notice: { kind: "info", message: "Telegram /login link captured and stripped from the URL bar." },
-      }));
-    }
+    if (!updated.linkToken) return;
+    const token = updated.linkToken;
+    runtime.runFork(
+      Effect.promise(async () => {
+        const currentSpec = await observeSpecState();
+        if (currentSpec.accountStatus === "AccountAwaitingApproval") {
+          await sendEvent({ type: "signOutAccount" });
+        }
+        vault.capturedLinkToken = token;
+        clearPendingLogin();
+        vault.pendingLogin = null;
+        emitDetails((prev) => ({
+          ...prev,
+          accountCode: null,
+          accountCodeExpiresAt: null,
+          hasPendingLinkToken: true,
+          notice: { kind: "info", message: "Telegram /login link captured and stripped from the URL bar." },
+        }));
+      }),
+    );
   };
 
   return {
@@ -396,8 +414,8 @@ export function createWorkspaceController(options: WorkspaceControllerOptions = 
       if (wasEmpty && captureBrowserUrl && typeof window !== "undefined") {
         window.addEventListener("hashchange", onHashChange);
       }
-      if (!probedOnce) {
-        runtime.runFork(Effect.promise(() => bootstrapLiveAndSession()));
+      if (!bootstrapPromise) {
+        runtime.runFork(Effect.promise(() => ensureBootstrapped()));
       }
       return () => {
         listeners.delete(listener);

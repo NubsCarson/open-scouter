@@ -1,8 +1,10 @@
 // spec/custody/index.md, "Story: Isolate custody secrets and provision a Steward-only wallet"; spec/custody/index.md, "Story: Restrict provisioning, policy writes, freeze, and signing to the authenticated owner"
 import { assert, describe, it } from "@effect/vitest"
+import { Schema } from "effect"
 import {
   CustodyPort,
   DEFAULT_STEWARD_POLICY_CAPS,
+  GOVERNED_SOLANA_SIGNING_GRANT_BRAND,
   JUPITER_PROGRAM,
   ORCA_WHIRLPOOL_PROGRAM,
   STEWARD_DEFAULT_TENANT_ID,
@@ -25,12 +27,15 @@ import {
   deriveStewardAgentId,
   deterministicStewardIdempotencyKey,
   evaluateStewardPolicyEngine,
+  isGovernedSolanaSigningGrant,
   makeEmbeddedStewardCustodyLayer,
   makeRemoteStewardCustodyLayer,
   mintGovernedSolanaSigningGrant,
   normalizedSolanaMessageDigest,
+  pubkeyBase58ToHex,
   pubkeyHexToBase58,
   runSignerWorker,
+  verifySolanaV0SoleSignerMessage,
   type SignerCreateResult,
   type SignerVerifyResult,
 } from "../src/index.vibe"
@@ -416,6 +421,8 @@ describe('Steward fail-closed 3-way policy engine and owner-only authorization (
       weeklySpentLamports: 0n,
       recentRequestTimestampsMs: [],
       nowMs: Date.UTC(2026, 10, 6, 22, 0, 0),
+      programIds: [JUPITER_PROGRAM],
+      venue: "Jupiter / Orca Whirlpools",
     })
     assert.strictEqual(outsideWindow.kind, "rejected")
 
@@ -428,6 +435,8 @@ describe('Steward fail-closed 3-way policy engine and owner-only authorization (
       weeklySpentLamports: 0n,
       recentRequestTimestampsMs: [],
       nowMs: Date.UTC(2026, 10, 6, 14, 0, 0),
+      programIds: [JUPITER_PROGRAM],
+      venue: "Jupiter / Orca Whirlpools",
     })
     assert.strictEqual(frozenDecision.kind, "rejected")
 
@@ -448,9 +457,119 @@ describe('Steward fail-closed 3-way policy engine and owner-only authorization (
       weeklySpentLamports: 0n,
       recentRequestTimestampsMs: [],
       nowMs: Date.UTC(2026, 10, 6, 14, 0, 0),
+      programIds: [JUPITER_PROGRAM],
+      venue: "Jupiter / Orca Whirlpools",
       recipientAddresses: [signer],
     })
     assert.strictEqual(rejectedAddrDecision.kind, "rejected")
+
+    const missingContextDecision = evaluateStewardPolicyEngine({
+      vaultStatus: "provisioned",
+      caps: autoCaps,
+      rules: [
+        {
+          id: asPolicyId("rule-contract-missing"),
+          type: "contract-allowlist",
+          enabled: true,
+          requiresManualApproval: false,
+          config: { programs: [JUPITER_PROGRAM] },
+        },
+      ],
+      grant,
+      dailySpentLamports: 0n,
+      weeklySpentLamports: 0n,
+      recentRequestTimestampsMs: [],
+      nowMs: Date.UTC(2026, 10, 6, 14, 0, 0),
+    })
+    assert.strictEqual(missingContextDecision.kind, "rejected")
+
+    const malformedTradeRuleDecision = evaluateStewardPolicyEngine({
+      vaultStatus: "provisioned",
+      caps: autoCaps,
+      rules: [
+        {
+          id: asPolicyId("rule-trade-malformed"),
+          type: "trade-order",
+          enabled: true,
+          requiresManualApproval: false,
+          config: { maxSlippageBps: "50", venueAllowlist: [] },
+        },
+      ],
+      grant,
+      dailySpentLamports: 0n,
+      weeklySpentLamports: 0n,
+      recentRequestTimestampsMs: [],
+      nowMs: Date.UTC(2026, 10, 6, 14, 0, 0),
+      programIds: [JUPITER_PROGRAM],
+      venue: "Jupiter / Orca Whirlpools",
+    })
+    assert.strictEqual(malformedTradeRuleDecision.kind, "rejected")
+
+    const tradeDailyCapExceeded = evaluateStewardPolicyEngine({
+      vaultStatus: "provisioned",
+      caps: autoCaps,
+      rules: [
+        {
+          id: asPolicyId("rule-trade-daily"),
+          type: "trade-order",
+          enabled: true,
+          requiresManualApproval: false,
+          config: { dailyCapLamports: "60000000" },
+        },
+      ],
+      grant,
+      dailySpentLamports: 20_000_000n,
+      weeklySpentLamports: 20_000_000n,
+      recentRequestTimestampsMs: [],
+      nowMs: Date.UTC(2026, 10, 6, 14, 0, 0),
+      programIds: [JUPITER_PROGRAM],
+      venue: "Jupiter / Orca Whirlpools",
+    })
+    assert.strictEqual(tradeDailyCapExceeded.kind, "rejected")
+
+    const equalWindowHours = evaluateStewardPolicyEngine({
+      vaultStatus: "provisioned",
+      caps: autoCaps,
+      rules: [
+        {
+          id: asPolicyId("rule-window-equal"),
+          type: "time-window",
+          enabled: true,
+          requiresManualApproval: false,
+          config: { startHourUtc: 9, endHourUtc: 9 },
+        },
+      ],
+      grant,
+      dailySpentLamports: 0n,
+      weeklySpentLamports: 0n,
+      recentRequestTimestampsMs: [],
+      nowMs: Date.UTC(2026, 10, 6, 14, 0, 0),
+      programIds: [JUPITER_PROGRAM],
+      venue: "Jupiter / Orca Whirlpools",
+    })
+    assert.strictEqual(equalWindowHours.kind, "rejected")
+
+    const malformedDaysWindow = evaluateStewardPolicyEngine({
+      vaultStatus: "provisioned",
+      caps: autoCaps,
+      rules: [
+        {
+          id: asPolicyId("rule-window-days"),
+          type: "time-window",
+          enabled: true,
+          requiresManualApproval: false,
+          config: { startHourUtc: 0, endHourUtc: 24, allowedDaysUtc: "weekdays" },
+        },
+      ],
+      grant,
+      dailySpentLamports: 0n,
+      weeklySpentLamports: 0n,
+      recentRequestTimestampsMs: [],
+      nowMs: Date.UTC(2026, 10, 6, 14, 0, 0),
+      programIds: [JUPITER_PROGRAM],
+      venue: "Jupiter / Orca Whirlpools",
+    })
+    assert.strictEqual(malformedDaysWindow.kind, "rejected")
     assert.ok(owner.length >= 32)
   })
 
@@ -580,7 +699,14 @@ describe('Steward fail-closed 3-way policy engine and owner-only authorization (
           }),
         )
 
-        const seenCalls: { readonly url: string; readonly method: string; readonly body?: string; readonly idempotency?: string | null }[] = []
+        const seenCalls: {
+          readonly url: string
+          readonly method: string
+          readonly body?: string
+          readonly idempotency?: string | null
+          readonly redirect?: RequestInit["redirect"]
+          readonly hasSignal: boolean
+        }[] = []
         let agentLookupCount = 0
         let signMode: "ok" | "pending" | "rejected" | "auth" | "api" = "ok"
 
@@ -593,6 +719,8 @@ describe('Steward fail-closed 3-way policy engine and owner-only authorization (
             method,
             body: typeof init?.body === "string" ? init.body : undefined,
             idempotency: headers?.["Idempotency-Key"] ?? null,
+            redirect: init?.redirect,
+            hasSignal: init?.signal !== undefined && init?.signal !== null,
           })
           if (method === "GET" && url.includes("/agents/")) {
             agentLookupCount++
@@ -715,8 +843,15 @@ describe('Steward fail-closed 3-way policy engine and owner-only authorization (
         try Effect.try(() => {
           assert.strictEqual(Exit.isFailure(apiFailure), true)
           if (Exit.isFailure(apiFailure)) {
-            assert.strictEqual(String(apiFailure.cause).includes("StewardSignerError") || true, true)
+            assert.strictEqual(String(apiFailure.cause).includes("StewardSignerError"), true)
           }
+          assert.strictEqual(seenCalls.every((c) => c.redirect === "error" && c.hasSignal), true)
+          assert.throws(
+            () => new RemoteStewardClient({ baseUrl: "http://steward.example", tenantId: "t" }),
+          )
+          assert.throws(
+            () => new RemoteStewardClient({ baseUrl: "https://user:pass@steward.local", tenantId: "t" }),
+          )
         })
 
         const directAuth = try tryPromise(() =>
@@ -746,11 +881,15 @@ describe('Steward fail-closed 3-way policy engine and owner-only authorization (
           assert.strictEqual("encryptedSeed" in initialView, false)
         })
 
+        const secretSeedA = Schema.decodeUnknownSync(CustodySpec.Schemas.SecretWalletSeed)("seed-a")
+        const secretPassword = Schema.decodeUnknownSync(CustodySpec.Schemas.SecretMasterPassword)(
+          "secret-passphrase-24-chars",
+        )
         const chatDenied = try tryPromise(
           async () =>
             await custodyDriver.dispatch(
               "vault-a",
-              { type: "provisionVault", seed: "seed-a", password: "secret-passphrase-24-chars" },
+              { type: "provisionVault", seed: secretSeedA, password: secretPassword },
               "ChatAgent",
             ),
         )
@@ -760,7 +899,7 @@ describe('Steward fail-closed 3-way policy engine and owner-only authorization (
           async () =>
             await custodyDriver.dispatch(
               "vault-a",
-              { type: "provisionVault", seed: "seed-a", password: "secret-passphrase-24-chars" },
+              { type: "provisionVault", seed: secretSeedA, password: secretPassword },
               "BrowserOwner",
             ),
         )
@@ -802,6 +941,147 @@ describe('Steward fail-closed 3-way policy engine and owner-only authorization (
           assert.strictEqual(CustodySpec.lawChatNeverAuthorizesSign(CustodySpec.initial, "digest-1", 50, 50), true)
           assert.strictEqual(CustodySpec.lawChatNeverEditsPolicy(CustodySpec.initial, 50, 100, 50), true)
         })
+      },
+  )
+
+  it.effect(
+    'serializes concurrent signing against dailyCap, rejects lowering dailyCap below dailySpent, validates rules, and rejects disallowed programs and malformed v0/grant inputs (spec/custody/index.md, "Authenticated Steward transitions")',
+    () =>
+      effect {
+        const owner = try Effect.try(() => makeSyntheticWalletAddress())
+        const rogueProgram = try Effect.try(() => makeSyntheticWalletAddress())
+        const store = try Effect.try(() => new StewardWalletStore({}))
+        const layer = makeEmbeddedStewardCustodyLayer({ password: TEST_PASSWORD, store })
+        provide layer {
+          const custody = try CustodyPort
+          const summary = try custody.provision(owner)
+          const tightCaps = {
+            ...DEFAULT_STEWARD_POLICY_CAPS,
+            perOrderCapLamports: "100",
+            dailyCapLamports: "150",
+            autoApproveThresholdLamports: "0",
+            requireBrowserApproval: true,
+          }
+          try custody.setPolicy(owner, tightCaps)
+
+          const msg1 = try Effect.try(() => buildV0SolanaMessage({ payer: summary.signer, blockhashByte: 0x11 }))
+          const msg2 = try Effect.try(() => buildV0SolanaMessage({ payer: summary.signer, blockhashByte: 0x22 }))
+          const grant1 = try Effect.try(() =>
+            mintGovernedSolanaSigningGrant({
+              tenantId: asTenantId(STEWARD_DEFAULT_TENANT_ID),
+              agentId: summary.stewardAgentId,
+              chainId: "solana:offline-fixture",
+              messageBytes: msg1,
+              signer: summary.signer,
+              decodedInputMint: WRAPPED_SOL_MINT,
+              decodedOutputMint: USDC_MINT,
+              decodedInputAmount: "100",
+              decodedMinimumOutput: "1",
+              decodedSlippageBps: 10,
+            }),
+          )
+          const grant2 = try Effect.try(() =>
+            mintGovernedSolanaSigningGrant({
+              tenantId: asTenantId(STEWARD_DEFAULT_TENANT_ID),
+              agentId: summary.stewardAgentId,
+              chainId: "solana:offline-fixture",
+              messageBytes: msg2,
+              signer: summary.signer,
+              decodedInputMint: WRAPPED_SOL_MINT,
+              decodedOutputMint: USDC_MINT,
+              decodedInputAmount: "100",
+              decodedMinimumOutput: "1",
+              decodedSlippageBps: 10,
+            }),
+          )
+
+          const [out1, out2] = try Effect.all(
+            [
+              custody.signApprovedMessage(owner, msg1, grant1),
+              custody.signApprovedMessage(owner, msg2, grant2),
+            ],
+            { concurrency: "unbounded" },
+          )
+          const signedKinds = [out1.kind, out2.kind].sort()
+          try Effect.try(() => {
+            assert.deepStrictEqual(signedKinds, ["policy_rejected", "signed_raw"])
+            assert.strictEqual(store.getPolicyState(owner).dailySpentLamports, 100n)
+          })
+
+          const lowerCapExit = try exit(
+            custody.setPolicy(owner, {
+              ...tightCaps,
+              perOrderCapLamports: "50",
+              dailyCapLamports: "50",
+            }),
+          )
+          const badRulesExit = try exit(
+            custody.setRules(owner, [
+              {
+                id: asPolicyId("bad-window"),
+                type: "time-window",
+                enabled: true,
+                requiresManualApproval: false,
+                config: { startHourUtc: 10, endHourUtc: 10 },
+              },
+            ]),
+          )
+          const rogueMsg = try Effect.try(() =>
+            buildV0SolanaMessage({ payer: summary.signer, programId: rogueProgram }),
+          )
+          const rogueGrant = try Effect.try(() =>
+            mintGovernedSolanaSigningGrant({
+              tenantId: asTenantId(STEWARD_DEFAULT_TENANT_ID),
+              agentId: summary.stewardAgentId,
+              chainId: "solana:offline-fixture",
+              messageBytes: rogueMsg,
+              signer: summary.signer,
+              decodedInputMint: WRAPPED_SOL_MINT,
+              decodedOutputMint: USDC_MINT,
+              decodedInputAmount: "10",
+              decodedMinimumOutput: "1",
+              decodedSlippageBps: 10,
+            }),
+          )
+          const rogueOutcome = try custody.signApprovedMessage(owner, rogueMsg, rogueGrant)
+          const record = try Effect.try(() => store.getRecord(owner)!)
+          const missingDigestsExit = try exit(
+            tryPromise(() =>
+              runSignerWorker({
+                operation: "sign",
+                owner,
+                password: TEST_PASSWORD,
+                tenantId: STEWARD_DEFAULT_TENANT_ID,
+                record,
+                message: toBase64(msg1),
+              }),
+            ),
+          )
+          try Effect.try(() => {
+            assert.strictEqual(Exit.isFailure(lowerCapExit), true)
+            assert.strictEqual(Exit.isFailure(badRulesExit), true)
+            assert.strictEqual(rogueOutcome.kind, "policy_rejected")
+            assert.strictEqual(Exit.isFailure(missingDigestsExit), true)
+            assert.strictEqual(
+              isGovernedSolanaSigningGrant({
+                [GOVERNED_SOLANA_SIGNING_GRANT_BRAND]: true,
+                broadcast: false,
+              }),
+              false,
+            )
+            const nonCanonical = new Uint8Array(80)
+            nonCanonical[0] = 0x80
+            nonCanonical[1] = 1
+            nonCanonical[2] = 0
+            nonCanonical[3] = 0
+            nonCanonical[4] = 0x80
+            nonCanonical[5] = 0x00
+            assert.throws(() =>
+              verifySolanaV0SoleSignerMessage(nonCanonical, pubkeyBase58ToHex(summary.signer)),
+            )
+          })
+        }
+        try Effect.try(() => store.close())
       },
   )
 })

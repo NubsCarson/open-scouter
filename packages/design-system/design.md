@@ -40,6 +40,9 @@ Editorial trading neutrals paired with one emerald primary accent and semantic s
 | `breakpoint.md` | 48rem |
 | `breakpoint.lg` | 64rem |
 | `breakpoint.xl` | 80rem |
+| `z.overlay` | 40 |
+| `z.modal` | 50 |
+| `z.popover` | 60 |
 | `duration.fast` | 100ms |
 | `duration.base` | 150ms |
 | `duration.slow` | 300ms |

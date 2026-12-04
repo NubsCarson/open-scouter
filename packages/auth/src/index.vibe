@@ -1,8 +1,10 @@
 export * as PairingSpec from "../gen/auth__pairing.effect.vibe"
 export * as LoginSpec from "../gen/auth__login.effect.vibe"
-export { OPEN_SCOUTER_VERSION } from "@open-scouter/core"
-
-export { decodeBase58, encodeBase58, isValidSolanaPubkey } from "./base58.ts"
+export {
+  OPEN_SCOUTER_VERSION,
+  decodeBase58,
+  encodeBase58,
+} from "@open-scouter/core"
 
 export {
   createLocalHmacSessionSigner,
@@ -14,6 +16,7 @@ export {
   generatePairingToken,
   generateWalletSessionToken,
   isValidOpaqueSecret,
+  isValidSolanaPubkey,
   localSessionKey,
   localSessionKeySync,
   sha256Hex,
@@ -36,6 +39,8 @@ export {
 
 export {
   AuthStore,
+  type AllowedAuthPragma,
+  type AtomicPairingOutcome,
   type AuthStoreOptions,
   type BrowserSessionRow,
   type ChallengeRow,
@@ -45,6 +50,11 @@ export {
   type LoginLinkRow,
   type PairingCodeRow,
 } from "./store.ts"
+
+export {
+  BoundedSlidingWindowLimiter,
+  type AuthRateLimitConfig,
+} from "./rate-limit.ts"
 
 export {
   handleAccountPortalRequest,

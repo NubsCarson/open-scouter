@@ -1,5 +1,24 @@
 export * as CoreSpec from "../gen/core.effect.vibe"
 
+export { decodeBase58, encodeBase58 } from "./base58.ts"
+
+export {
+  BONK_MINT,
+  BSOL_MINT,
+  JITOSOL_MINT,
+  JUP_MINT,
+  KNOWN_SOLANA_TOKENS,
+  KNOWN_SOLANA_TOKENS_BY_MINT,
+  MSOL_MINT,
+  ORCA_MINT,
+  PYTH_MINT,
+  RAY_MINT,
+  USDT_MINT,
+  WIF_MINT,
+  findKnownSolanaToken,
+  type KnownSolanaToken,
+} from "./tokens.ts"
+
 export {
   ADDRESS_LOOKUP_TABLE_PROGRAM,
   ATA_PROGRAM,
@@ -95,6 +114,7 @@ export {
   type ApiErrorDto,
   type BridgeEventRequestDto,
   type BridgeEventResponseDto,
+  type BridgePolicySummaryDto,
   type ChallengeRequestDto,
   type ChallengeResponseDto,
   type CustodyPoliciesResponseDto,
@@ -118,6 +138,8 @@ export {
   type NlSwapPlanResponse,
   type PairingCodeRequestDto,
   type PairingCodeResponseDto,
+  type PendingApprovalSummaryDto,
+  type PendingApprovalsResponseDto,
   type PortfolioBalanceItem,
   type PortfolioSnapshot,
   type ProtocolTvlSnapshot,

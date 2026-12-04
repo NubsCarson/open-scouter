@@ -1,10 +1,12 @@
+import { Semaphore } from "effect"
 import {
+  CoreSpec,
   CustodyError,
   CustodyPort,
+  DEFAULT_STEWARD_POLICY_CAPS,
   POLICY_VERSION,
   STEWARD_DEFAULT_TENANT_ID,
   asTenantId,
-  type CoreSpec,
   type CustodyHandle,
   type GovernedSolanaSigningGrant,
   type MessageDigest,
@@ -18,11 +20,18 @@ import {
   type WalletAddress,
 } from "@open-scouter/core"
 import * as CustodySpec from "../gen/custody.effect.vibe"
-import { pubkeyHexToBase58 } from "./base58.ts"
+import {
+  applyRealCustodyConformanceEvent,
+  closeRealCustodyShellSlot,
+  createRealCustodyShellSlot,
+  observeRealCustodyShellSlot,
+  type RealCustodyShellSlot,
+} from "./conformance-shell.ts"
 import {
   assertOwnerActor,
   evaluateStewardPolicyEngine,
   validateStewardPolicyCaps,
+  validateStewardPolicyRules,
 } from "./policy-engine.ts"
 import {
   RemoteStewardClient,
@@ -37,10 +46,19 @@ import {
   type SignerVerifyResult,
   type StewardWalletStore,
 } from "./signer-runner.ts"
-import { verifyGrantMatchesMessage } from "./solana-grant.ts"
+import {
+  extractStaticV0ProgramIds,
+  pubkeyHexToBase58,
+  requireMessageDigest,
+  verifyGrantMatchesMessage,
+} from "./solana-grant.ts"
 
-const ZERO_DIGEST =
-  "0000000000000000000000000000000000000000000000000000000000000000" as MessageDigest
+const ZERO_DIGEST: MessageDigest = requireMessageDigest(
+  "0000000000000000000000000000000000000000000000000000000000000000",
+)
+const DEFAULT_VENUE = DEFAULT_STEWARD_POLICY_CAPS.allowedVenues[0]
+const MAX_LOCAL_AUDIT_EVENTS_PER_OWNER = 200
+const MAX_CACHED_SUMMARIES = 256
 
 export interface EmbeddedCustodyConfig {
   readonly password: string
@@ -55,6 +73,8 @@ export interface RemoteCustodyLayerConfig extends RemoteStewardConfig {
   readonly actor?: CoreSpec.Actor
   readonly auditStore?: StewardWalletStore
   readonly now?: () => number
+  readonly programIdsForGrant?: (grant: GovernedSolanaSigningGrant) => readonly string[]
+  readonly venueForGrant?: (grant: GovernedSolanaSigningGrant) => string
 }
 
 function asCustodyError(code: CustodyError["code"], error: unknown, fallback: string): CustodyError {
@@ -62,11 +82,24 @@ function asCustodyError(code: CustodyError["code"], error: unknown, fallback: st
   return new CustodyError({ code, message })
 }
 
-effect function requireOwnerActor(actor: CoreSpec.Actor): void!CustodyError {
-  if (!CustodySpec.canProvisionVault(CustodySpec.initial, "seed-a", "secret-passphrase-24-chars", actor)) {
+effect function requirePolicyOwnerActor(actor: CoreSpec.Actor): void!CustodyError {
+  if (!CoreSpec.canMutateStewardPolicy(actor)) {
     throw new CustodyError({
       code: "owner_mismatch",
-      message: "Only the authenticated browser owner may mutate Steward custody or authorize signing",
+      message: "Only the authenticated browser owner may mutate Steward custody policy",
+    })
+  }
+  try Effect.try({
+    try: () => assertOwnerActor(actor),
+    catch: (error) => asCustodyError("owner_mismatch", error, "Owner authorization required"),
+  })
+}
+
+effect function requireSignOwnerActor(actor: CoreSpec.Actor): void!CustodyError {
+  if (!CoreSpec.canAuthorizeStewardSign(actor, "StewardOnly")) {
+    throw new CustodyError({
+      code: "owner_mismatch",
+      message: "Only the authenticated browser owner may authorize Steward signing",
     })
   }
   try Effect.try({
@@ -99,13 +132,29 @@ effect function computeAgentId(owner: WalletAddress): ReturnType<typeof deriveSt
   })
 }
 
+function getOwnerSemaphore(
+  locks: Map<string, Semaphore.Semaphore>,
+  owner: string,
+): Semaphore.Semaphore {
+  let lock = locks.get(owner)
+  if (lock === undefined) {
+    if (locks.size >= MAX_CACHED_SUMMARIES) {
+      const oldest = locks.keys().next().value
+      if (oldest !== undefined) locks.delete(oldest)
+    }
+    lock = Semaphore.makeUnsafe(1)
+    locks.set(owner, lock)
+  }
+  return lock
+}
+
 effect function embeddedProvision(
   config: EmbeddedCustodyConfig,
   actor: CoreSpec.Actor,
   tenantId: string,
   owner: WalletAddress,
 ): StewardWalletSummary!CustodyError {
-  try requireOwnerActor(actor)
+  try requirePolicyOwnerActor(actor)
   const existing = try readWalletRecord(config.store, owner)
   const agentId = try computeAgentId(owner)
   if (existing !== null) {
@@ -124,14 +173,17 @@ effect function embeddedProvision(
       created: false,
     }
   }
-  const created = try tryPromise({
-    try: () =>
-      runSignerWorker<SignerCreateResult>({
-        operation: "create",
-        owner,
-        password: config.password,
-        tenantId,
-      }),
+  const created = try Effect.tryPromise({
+    try: (signal) =>
+      runSignerWorker<SignerCreateResult>(
+        {
+          operation: "create",
+          owner,
+          password: config.password,
+          tenantId,
+        },
+        { signal },
+      ),
     catch: (error) => asCustodyError("signer_failed", error, "Isolated Steward signer failed"),
   })
   const signer = try decodeSignerAddress(created.pubkey)
@@ -165,6 +217,7 @@ effect function embeddedEvaluate(
   nowFn: () => number,
   owner: WalletAddress,
   grant: GovernedSolanaSigningGrant,
+  extractedProgramIds?: readonly string[],
 ): PolicyDecision!CustodyError {
   return try Effect.try({
     try: () => {
@@ -180,8 +233,8 @@ effect function embeddedEvaluate(
         weeklySpentLamports: state.weeklySpentLamports,
         recentRequestTimestampsMs: recent,
         nowMs,
-        programIds: config.programIdsForGrant?.(grant),
-        venue: config.venueForGrant?.(grant),
+        programIds: config.programIdsForGrant?.(grant) ?? extractedProgramIds,
+        venue: config.venueForGrant?.(grant) ?? DEFAULT_VENUE,
         policyVersion: `${POLICY_VERSION}:v${state.policyVersion}`,
       })
     },
@@ -198,7 +251,7 @@ effect function embeddedSign(
   messageBytes: Uint8Array,
   grant: GovernedSolanaSigningGrant,
 ): StewardSignOutcome!CustodyError {
-  try requireOwnerActor(actor)
+  try requireSignOwnerActor(actor)
   const record = try readWalletRecord(config.store, owner)
   if (record === null) {
     throw new CustodyError({ code: "not_provisioned", message: "Steward wallet is not provisioned" })
@@ -208,7 +261,11 @@ effect function embeddedSign(
     try: () => verifyGrantMatchesMessage(grant, messageBytes, signer),
     catch: (error) => asCustodyError("owner_mismatch", error, "Signing grant does not match message"),
   })
-  const decision = try embeddedEvaluate(config, nowFn, owner, grant)
+  const programIds = try Effect.try({
+    try: () => config.programIdsForGrant?.(grant) ?? extractStaticV0ProgramIds(messageBytes),
+    catch: (error) => asCustodyError("policy_rejected", error, "Unable to decode transaction programs"),
+  })
+  const decision = try embeddedEvaluate(config, nowFn, owner, grant, programIds)
   if (decision.kind === "rejected") {
     try Effect.try({
       try: () =>
@@ -224,16 +281,19 @@ effect function embeddedSign(
     })
     return { kind: "policy_rejected", messageDigest: grant.messageDigest, reasons: decision.reasons }
   }
-  const signed = try tryPromise({
-    try: () =>
-      signWithIsolatedWorker({
-        owner,
-        password: config.password,
-        tenantId,
-        record,
-        messageBytes,
-        grant,
-      }),
+  const signed = try Effect.tryPromise({
+    try: (signal) =>
+      signWithIsolatedWorker(
+        {
+          owner,
+          password: config.password,
+          tenantId,
+          record,
+          messageBytes,
+          grant,
+        },
+        { signal },
+      ),
     catch: (error) => asCustodyError("signer_failed", error, "Isolated Steward signer failed"),
   })
   try Effect.try({
@@ -269,6 +329,7 @@ export effect function createEmbeddedCustodyHandle(
   }
   const actor: CoreSpec.Actor = config.actor ?? "BrowserOwner"
   const nowFn = config.now ?? (() => Date.now())
+  const ownerLocks = new Map<string, Semaphore.Semaphore>()
   const tenantId = try Effect.try({
     try: () => config.store.getTenantId(),
     catch: (error) => asCustodyError("invalid_config", error, "Invalid custody store"),
@@ -278,22 +339,28 @@ export effect function createEmbeddedCustodyHandle(
     owner: WalletAddress,
     record: StewardWalletRecord,
   ): WalletAddress!CustodyError {
-    const verified = try tryPromise({
-      try: () =>
-        runSignerWorker<SignerVerifyResult>({
-          operation: "verify",
-          owner,
-          password: config.password,
-          tenantId,
-          record,
-        }),
+    const verified = try Effect.tryPromise({
+      try: (signal) =>
+        runSignerWorker<SignerVerifyResult>(
+          {
+            operation: "verify",
+            owner,
+            password: config.password,
+            tenantId,
+            record,
+          },
+          { signal },
+        ),
       catch: (error) => asCustodyError("signer_failed", error, "Custody record verification failed"),
     })
     return try decodeSignerAddress(verified.pubkey)
   }
 
   return {
-    provision: (owner) => embeddedProvision(config, actor, tenantId, owner),
+    provision: (owner) =>
+      getOwnerSemaphore(ownerLocks, owner).withPermits(1)(
+        embeddedProvision(config, actor, tenantId, owner),
+      ),
     effect getSummary(owner) {
       const existing = try readWalletRecord(config.store, owner)
       if (existing === null) return null
@@ -320,37 +387,44 @@ export effect function createEmbeddedCustodyHandle(
       })
       return state.caps
     },
-    effect setPolicy(owner, caps) {
-      try requireOwnerActor(actor)
-      const record = try readWalletRecord(config.store, owner)
-      if (record === null) {
-        throw new CustodyError({ code: "not_provisioned", message: "Steward wallet is not provisioned" })
-      }
-      const validationError = try Effect.try({
-        try: () => validateStewardPolicyCaps(caps),
-        catch: (error) => asCustodyError("invalid_config", error, "Invalid policy caps"),
-      })
-      if (validationError !== null) {
-        throw new CustodyError({ code: "invalid_config", message: validationError })
-      }
-      const signer = try decodeSignerAddress(record.pubkey)
-      const saved = try Effect.try({
-        try: () => {
-          const next = config.store.savePolicyCaps(owner, caps)
-          config.store.appendAuditEvent({
-            kind: "policy.updated",
-            owner,
-            signer,
-            policyVersion: `${POLICY_VERSION}:v${next.policyVersion}`,
-            requestHash: ZERO_DIGEST,
-            outcome: "approved",
+    setPolicy: (owner, caps) =>
+      getOwnerSemaphore(ownerLocks, owner).withPermits(1)(
+        effect {
+          try requirePolicyOwnerActor(actor)
+          const record = try readWalletRecord(config.store, owner)
+          if (record === null) {
+            throw new CustodyError({ code: "not_provisioned", message: "Steward wallet is not provisioned" })
+          }
+          const validationError = try Effect.try({
+            try: () => validateStewardPolicyCaps(caps),
+            catch: (error) => asCustodyError("invalid_config", error, "Invalid policy caps"),
           })
-          return next
+          if (validationError !== null) {
+            throw new CustodyError({ code: "invalid_config", message: validationError })
+          }
+          const signer = try decodeSignerAddress(record.pubkey)
+          const saved = try Effect.try({
+            try: () => {
+              const next = config.store.savePolicyCaps(owner, caps)
+              config.store.appendAuditEvent({
+                kind: "policy.updated",
+                owner,
+                signer,
+                policyVersion: `${POLICY_VERSION}:v${next.policyVersion}`,
+                requestHash: ZERO_DIGEST,
+                outcome: "approved",
+              })
+              return next
+            },
+            catch: (error) => {
+              const msg = error instanceof Error ? error.message : "Failed saving policy caps"
+              const code = msg.includes("dailyCapLamports") ? "invalid_config" : "signer_failed"
+              return new CustodyError({ code, message: msg })
+            },
+          })
+          return saved.caps
         },
-        catch: (error) => asCustodyError("signer_failed", error, "Failed saving policy caps"),
-      })
-      return saved.caps
-    },
+      ),
     effect getRules(owner) {
       const state = try Effect.try({
         try: () => config.store.getPolicyState(owner),
@@ -358,30 +432,40 @@ export effect function createEmbeddedCustodyHandle(
       })
       return state.rules
     },
-    effect setRules(owner, rules) {
-      try requireOwnerActor(actor)
-      const record = try readWalletRecord(config.store, owner)
-      if (record === null) {
-        throw new CustodyError({ code: "not_provisioned", message: "Steward wallet is not provisioned" })
-      }
-      const signer = try decodeSignerAddress(record.pubkey)
-      const saved = try Effect.try({
-        try: () => {
-          const next = config.store.savePolicyRules(owner, rules)
-          config.store.appendAuditEvent({
-            kind: "policy.updated",
-            owner,
-            signer,
-            policyVersion: `${POLICY_VERSION}:v${next.policyVersion}`,
-            requestHash: ZERO_DIGEST,
-            outcome: "approved",
+    setRules: (owner, rules) =>
+      getOwnerSemaphore(ownerLocks, owner).withPermits(1)(
+        effect {
+          try requirePolicyOwnerActor(actor)
+          const record = try readWalletRecord(config.store, owner)
+          if (record === null) {
+            throw new CustodyError({ code: "not_provisioned", message: "Steward wallet is not provisioned" })
+          }
+          const validationError = try Effect.try({
+            try: () => validateStewardPolicyRules(rules),
+            catch: (error) => asCustodyError("invalid_config", error, "Invalid policy rules"),
           })
-          return next
+          if (validationError !== null) {
+            throw new CustodyError({ code: "invalid_config", message: validationError })
+          }
+          const signer = try decodeSignerAddress(record.pubkey)
+          const saved = try Effect.try({
+            try: () => {
+              const next = config.store.savePolicyRules(owner, rules)
+              config.store.appendAuditEvent({
+                kind: "policy.updated",
+                owner,
+                signer,
+                policyVersion: `${POLICY_VERSION}:v${next.policyVersion}`,
+                requestHash: ZERO_DIGEST,
+                outcome: "approved",
+              })
+              return next
+            },
+            catch: (error) => asCustodyError("signer_failed", error, "Failed saving policy rules"),
+          })
+          return saved.rules
         },
-        catch: (error) => asCustodyError("signer_failed", error, "Failed saving policy rules"),
-      })
-      return saved.rules
-    },
+      ),
     effect listAuditEvents(owner, limit) {
       return try Effect.try({
         try: () => config.store.listAuditEvents(owner, limit),
@@ -390,20 +474,25 @@ export effect function createEmbeddedCustodyHandle(
     },
     evaluatePolicy: (owner, grant) => embeddedEvaluate(config, nowFn, owner, grant),
     signApprovedMessage: (owner, messageBytes, grant) =>
-      embeddedSign(config, actor, tenantId, nowFn, owner, messageBytes, grant),
+      getOwnerSemaphore(ownerLocks, owner).withPermits(1)(
+        embeddedSign(config, actor, tenantId, nowFn, owner, messageBytes, grant),
+      ),
     verifyRecord,
     effect rewrapRecord(owner, record, sourceTenant) {
-      try requireOwnerActor(actor)
-      const migrated = try tryPromise({
-        try: () =>
-          runSignerWorker<StewardWalletRecord>({
-            operation: "migrate",
-            owner,
-            password: config.password,
-            tenantId,
-            sourceTenant,
-            record,
-          }),
+      try requirePolicyOwnerActor(actor)
+      const migrated = try Effect.tryPromise({
+        try: (signal) =>
+          runSignerWorker<StewardWalletRecord>(
+            {
+              operation: "migrate",
+              owner,
+              password: config.password,
+              tenantId,
+              sourceTenant,
+              record,
+            },
+            { signal },
+          ),
         catch: (error) => asCustodyError("migration_failed", error, "Custody record rewrap failed"),
       })
       if (migrated.pubkey !== record.pubkey) {
@@ -437,6 +526,15 @@ function mapRemoteError(error: unknown, fallback: string): CustodyError {
   return asCustodyError("signer_failed", error, fallback)
 }
 
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  map.delete(key)
+  map.set(key, value)
+  if (map.size > maxEntries) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) map.delete(oldest)
+  }
+}
+
 export effect function createRemoteCustodyHandle(
   config: RemoteCustodyLayerConfig,
 ): CustodyHandle!CustodyError {
@@ -465,7 +563,10 @@ export effect function createRemoteCustodyHandle(
       ...event,
       timestamp: new Date(nowFn()).toISOString(),
     })
-    localEvents.set(event.owner, existing)
+    if (existing.length > MAX_LOCAL_AUDIT_EVENTS_PER_OWNER) {
+      existing.length = MAX_LOCAL_AUDIT_EVENTS_PER_OWNER
+    }
+    setBoundedMap(localEvents, event.owner, existing, MAX_CACHED_SUMMARIES)
   }
 
   effect function getPolicy(owner: WalletAddress): StewardPolicyCaps!CustodyError {
@@ -476,7 +577,7 @@ export effect function createRemoteCustodyHandle(
     })
   }
 
-  effect function getRules(owner: WalletAddress): readonly StewardPolicyRule[]!CustodyError {
+  effect function getRules(owner: WalletAddress): (readonly StewardPolicyRule[])!CustodyError {
     const agentId = try computeAgentId(owner)
     return try tryPromise({
       try: () => client.getRules(agentId),
@@ -486,12 +587,12 @@ export effect function createRemoteCustodyHandle(
 
   return {
     effect provision(owner) {
-      try requireOwnerActor(actor)
+      try requirePolicyOwnerActor(actor)
       const summary = try tryPromise({
         try: () => client.provisionAgentWallet(owner),
         catch: (error) => mapRemoteError(error, "Remote Steward provisioning failed"),
       })
-      summaries.set(owner, summary)
+      setBoundedMap(summaries, owner, summary, MAX_CACHED_SUMMARIES)
       try recordAudit({
         kind: "custody.provisioned",
         owner,
@@ -507,7 +608,7 @@ export effect function createRemoteCustodyHandle(
     },
     getPolicy,
     effect setPolicy(owner, caps) {
-      try requireOwnerActor(actor)
+      try requirePolicyOwnerActor(actor)
       const validationError = try Effect.try({
         try: () => validateStewardPolicyCaps(caps),
         catch: (error) => asCustodyError("invalid_config", error, "Invalid policy caps"),
@@ -523,7 +624,14 @@ export effect function createRemoteCustodyHandle(
     },
     getRules,
     effect setRules(owner, rules) {
-      try requireOwnerActor(actor)
+      try requirePolicyOwnerActor(actor)
+      const validationError = try Effect.try({
+        try: () => validateStewardPolicyRules(rules),
+        catch: (error) => asCustodyError("invalid_config", error, "Invalid policy rules"),
+      })
+      if (validationError !== null) {
+        throw new CustodyError({ code: "invalid_config", message: validationError })
+      }
       const agentId = try computeAgentId(owner)
       return try tryPromise({
         try: () => client.setRules(agentId, rules),
@@ -553,14 +661,29 @@ export effect function createRemoteCustodyHandle(
             weeklySpentLamports: 0n,
             recentRequestTimestampsMs: [],
             nowMs: nowFn(),
+            programIds: config.programIdsForGrant?.(grant),
+            venue: config.venueForGrant?.(grant) ?? DEFAULT_VENUE,
             policyVersion: POLICY_VERSION,
           }),
         catch: (error) => asCustodyError("policy_rejected", error, "Policy evaluation failed"),
       })
     },
     effect signApprovedMessage(owner, messageBytes, grant) {
-      try requireOwnerActor(actor)
+      try requireSignOwnerActor(actor)
       const agentId = try computeAgentId(owner)
+      if (grant.agentId !== agentId) {
+        throw new CustodyError({
+          code: "owner_mismatch",
+          message: "Signing grant agentId does not match owner's Steward agent",
+        })
+      }
+      const known = summaries.get(owner)
+      if (known && grant.signer !== known.signer) {
+        throw new CustodyError({
+          code: "owner_mismatch",
+          message: "Signing grant signer does not match provisioned Steward wallet",
+        })
+      }
       const outcome = try tryPromise({
         try: () => client.signSolanaOutcome({ agentId, messageBytes, grant }),
         catch: (error) => mapRemoteError(error, "Remote Steward sign-solana failed"),
@@ -589,7 +712,7 @@ export effect function createRemoteCustodyHandle(
     effect rewrapRecord(_owner, _record, _sourceTenant) {
       throw new CustodyError({
         code: "disabled",
-        message: "Remote Steward vaults manage key wrapping remotely",
+        message: "Remote Steward vaults do not expose local encrypted records",
       })
     },
   }
@@ -610,49 +733,49 @@ export interface CustodyConformanceController {
 }
 
 export effect function createCustodyConformanceController(): CustodyConformanceController!! {
-  const states = new Map<string, CustodySpec.CustodyState>()
-  const outputs = new Map<string, readonly CustodySpec.CustodyEffect[]>()
+  const slots = new Map<string, RealCustodyShellSlot>()
+  const initialView = CustodySpec.publicView(CustodySpec.initial)
 
-  function getState(key: string): CustodySpec.CustodyState {
-    return states.get(key) ?? CustodySpec.initial
+  effect function getSlot(key: string): RealCustodyShellSlot!! {
+    let slot = slots.get(key)
+    if (slot === undefined) {
+      slot = try Effect.orDie(Effect.try(() => createRealCustodyShellSlot(key)))
+      slots.set(key, slot)
+    }
+    return slot
   }
 
   return {
     effect reset() {
-      states.clear()
-      outputs.clear()
+      for (const slot of slots.values()) {
+        try Effect.orDie(Effect.try(() => closeRealCustodyShellSlot(slot)))
+      }
+      slots.clear()
     },
     effect dispatch(key: string, event: CustodySpec.Event, by: CoreSpec.Actor) {
-      const current = getState(key)
-      return effect {
-        const stepped = try CustodySpec.apply(current, event, by)
-        states.set(key, stepped.state)
-        outputs.set(key, stepped.out)
-        return "accepted" as const
-      } catch () => {
-        outputs.set(key, [])
-        return "refused" as const
-      }
+      const slot = try getSlot(key)
+      return try Effect.orDie(Effect.try(() => applyRealCustodyConformanceEvent(slot, event, by)))
     },
     effect receive(key: string, raw: unknown, by: unknown) {
-      const current = getState(key)
+      const slot = try getSlot(key)
       return effect {
         const parsedEvent = try CustodySpec.decodeEvent(raw)
         const parsedSender = try CustodySpec.decodeSender(by)
-        const stepped = try CustodySpec.apply(current, parsedEvent, parsedSender)
-        states.set(key, stepped.state)
-        outputs.set(key, stepped.out)
-        return "accepted" as const
+        return try Effect.orDie(
+          Effect.try(() => applyRealCustodyConformanceEvent(slot, parsedEvent, parsedSender)),
+        )
       } catch () => {
-        outputs.set(key, [])
+        slot.lastOutput = []
         return "refused" as const
       }
     },
     effect observe(key: string) {
-      return CustodySpec.publicView(getState(key))
+      const slot = try getSlot(key)
+      return try Effect.orDie(Effect.try(() => observeRealCustodyShellSlot(slot, initialView)))
     },
     effect observeOutput(key: string) {
-      return outputs.get(key) ?? []
+      const slot = try getSlot(key)
+      return slot.lastOutput
     },
   }
 }

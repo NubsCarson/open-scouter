@@ -28,8 +28,19 @@ export interface CliContext {
 }
 
 export type CommandResult<T = unknown> =
-  | { readonly ok: true; readonly data: T; readonly lines?: readonly string[] }
-  | { readonly ok: false; readonly message: string; readonly exitCode?: number; readonly data?: T };
+  | {
+      readonly ok: true;
+      readonly data: T;
+      readonly lines?: readonly string[];
+      readonly silentStdout?: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly message: string;
+      readonly exitCode?: number;
+      readonly data?: T;
+      readonly lines?: readonly string[];
+    };
 
 export interface CommandSpec<F extends FlagSpecs = FlagSpecs> {
   readonly name: string;
@@ -213,7 +224,14 @@ function emitHelp(io: CliIo, json: boolean, commands: readonly RegisteredCommand
   io.writeOut(target ? formatCommandHelp(target) : formatGlobalHelp(commands));
 }
 
-function emitFailure(io: CliIo, json: boolean, command: string | undefined, message: string, data?: unknown): void {
+function emitFailure(
+  io: CliIo,
+  json: boolean,
+  command: string | undefined,
+  message: string,
+  data?: unknown,
+  lines?: readonly string[],
+): void {
   if (json) {
     emitJson(io, {
       ok: false,
@@ -222,6 +240,9 @@ function emitFailure(io: CliIo, json: boolean, command: string | undefined, mess
       ...(data !== undefined ? { data } : {}),
     });
     return;
+  }
+  if (lines && lines.length > 0) {
+    io.writeErr(`${lines.join("\n")}\n`);
   }
   io.writeErr(`error: ${message}\n`);
 }
@@ -331,8 +352,11 @@ export async function runCliWithCommands(
   };
   const result = await command.execute(tail, ctx);
   if (!result.ok) {
-    emitFailure(options.io, json, command.name, result.message, result.data);
+    emitFailure(options.io, json, command.name, result.message, result.data, result.lines);
     return result.exitCode ?? 1;
+  }
+  if (result.silentStdout) {
+    return 0;
   }
   if (json) {
     emitJson(options.io, { ok: true, command: command.name, data: result.data });

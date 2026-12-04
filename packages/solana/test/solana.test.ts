@@ -2,8 +2,10 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import zlib from "node:zlib";
 import {
+  ADDRESS_LOOKUP_TABLE_PROGRAM,
   ATA_PROGRAM,
   COMPUTE_BUDGET_PROGRAM,
   GOVERNED_SOLANA_SIGNING_GRANT_BRAND,
@@ -22,49 +24,76 @@ import {
 import {
   address,
   getAddressDecoder,
+  getAddressEncoder,
   getCompiledTransactionMessageEncoder,
-  getTransactionEncoder,
-  type Transaction,
 } from "@solana/kit";
 import { Effect } from "effect";
 import { describe, expect, it } from "vitest";
 import {
   BONK_MINT,
+  BSOL_MINT,
   DEFAULT_MAX_SWAP_FEE_LAMPORTS,
   GENERAL_OUTER_PROGRAM_ALLOWLIST,
+  JITOSOL_MINT,
   JUP_MINT,
   JUPITER_ROUTE_DISCRIMINATORS,
+  KNOWN_TOKEN_REGISTRY,
   LiveJupiterClient,
   LiveSolanaRpcClient,
   LocalChain,
+  MSOL_MINT,
+  ORCA_MINT,
+  PYTH_MINT,
+  RAY_MINT,
+  USDT_MINT,
+  WIF_MINT,
   classifyGeneralJupiterRoute,
+  compileJupiterBuildToV0Message,
   computeMinimumOutputCeil,
   decodeBase64Strict,
+  decodeBuildBlockhash,
   decodeCanonicalMessage,
   decodeExactInput,
   decodeSplTokenAccountState,
+  encodeSignedTransactionWire,
   encodeSplTokenAccountData,
+  extractUnknownInputMint,
   inspectGeneralSwapMessage,
   isMainnetSendEnabled,
   makeMarketResearchHandle,
   marketResearchLive,
+  minimumOutputBigInt,
   mintGeneralGovernedSolanaSigningGrant,
   mintGovernedSolanaSigningGrant,
   normalizedSolanaMessageDigest,
   parseNlSwapIntent,
   resolveDefaultFixturesDir,
+  resolveTokenMint,
+  runJournalTx,
   solanaChainScopedLive,
   verifyBuildQuote,
   verifyGeneralBuildQuote,
   verifyGeneralSwapSimulationDeltas,
+  verifyLiveGeneralJupiterSwap,
   verifyProgramProvenance,
   verifyQualifiedRouteBytes,
   verifyWhirlpools,
   type CompiledMessageWithLifetime,
   type FixtureBuild,
+  type RpcAccountInfo,
   type SimulationAccountState,
   type SnapshotAccountEntry,
 } from "../src/index.vibe";
+
+function encodeAddressLookupTableData(entries: readonly string[]): Uint8Array {
+  const encoder = getAddressEncoder();
+  const data = new Uint8Array(56 + entries.length * 32);
+  new DataView(data.buffer).setUint32(0, 1, true);
+  for (let i = 0; i < entries.length; i += 1) {
+    data.set(encoder.encode(address(entries[i])), 56 + i * 32);
+  }
+  return data;
+}
 
 function generateEd25519Wallet(): {
   readonly wallet: WalletAddress;
@@ -82,11 +111,7 @@ function generateEd25519Wallet(): {
     new Uint8Array(crypto.sign(null, messageBytes, privateKey));
   const signTransactionWire = (messageBytes: Uint8Array) => {
     const sigBytes = signMessage(messageBytes);
-    const tx = {
-      messageBytes,
-      signatures: { [addr]: sigBytes },
-    } as unknown as Transaction;
-    return new Uint8Array(getTransactionEncoder().encode(tx));
+    return encodeSignedTransactionWire(messageBytes, wallet, sigBytes);
   };
   return { wallet, signMessage, signTransactionWire };
 }
@@ -97,6 +122,9 @@ function makeTempDir(prefix: string): string {
 
 describe('Solana route verification and LiteSVM offline chain (spec/solana/index.md, "Story: Qualify only verified Jupiter route_v2 Orca Whirlpool swaps")', () => {
   const fixturesDir = resolveDefaultFixturesDir();
+  const hasElfFixtures =
+    fs.existsSync(path.join(fixturesDir, "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4.elf.gz")) &&
+    fs.existsSync(path.join(fixturesDir, "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc.elf.gz"));
 
   it('verifies captured sol-to-usdc and usdc-to-sol quotes and enforces 1-atom OB-02 slippage boundary (spec/solana/index.md, "Route qualification vocabulary and ceiling minimum output")', () => {
     const cases = [
@@ -145,7 +173,7 @@ describe('Solana route verification and LiteSVM offline chain (spec/solana/index
     }
   });
 
-  it('rejects malformed route_v2 discriminators, fees, truncated payloads, trailing bytes, and substituted CPI accounts (spec/solana/index.md, "Pure qualification laws hold for all inputs")', async () => {
+  it.skipIf(!hasElfFixtures)('rejects malformed route_v2 discriminators, fees, truncated payloads, trailing bytes, and substituted CPI accounts (spec/solana/index.md, "Pure qualification laws hold for all inputs")', async () => {
     const file = JSON.parse(
       fs.readFileSync(path.join(fixturesDir, "sol-to-usdc-local-result.json"), "utf8"),
     ) as { request: { taker: string }; build: Omit<FixtureBuild, "taker"> };
@@ -196,7 +224,7 @@ describe('Solana route verification and LiteSVM offline chain (spec/solana/index
     }
   });
 
-  it('derives blockhash-invariant normalizedSolanaMessageDigest and governed signing grants strictly from transaction bytes (spec/solana/index.md, "Route qualification vocabulary and ceiling minimum output")', async () => {
+  it.skipIf(!hasElfFixtures)('derives blockhash-invariant normalizedSolanaMessageDigest and governed signing grants strictly from transaction bytes (spec/solana/index.md, "Route qualification vocabulary and ceiling minimum output")', async () => {
     const chain = await LocalChain.create("sol-to-usdc", { fixturesDir });
     const signer = generateEd25519Wallet();
     await chain.fundFixtureWallet(signer.wallet);
@@ -260,7 +288,7 @@ describe('Solana route verification and LiteSVM offline chain (spec/solana/index
     ).rejects.toThrow(/close/i);
   });
 
-  it('executes both sol-to-usdc and usdc-to-sol swaps with exact fee/rent deltas via Effect SolanaChainPort and rejects replays (spec/solana/index.md, "Story: Gate local fixture verification on SHA-256 program provenance")', async () => {
+  it.skipIf(!hasElfFixtures)('executes both sol-to-usdc and usdc-to-sol swaps with exact fee/rent deltas via Effect SolanaChainPort and rejects replays (spec/solana/index.md, "Story: Gate local fixture verification on SHA-256 program provenance")', async () => {
     for (const direction of ["sol-to-usdc", "usdc-to-sol"] as const) {
       const signer = generateEd25519Wallet();
       const layer = solanaChainScopedLive(direction, { fixturesDir });
@@ -293,7 +321,7 @@ describe('Solana route verification and LiteSVM offline chain (spec/solana/index
     }
   });
 
-  it('rejects tampered ELF provenance hashes and deterministically replays chain.sqlite3 after restart (spec/solana/index.md, "Provenance gate state machine")', async () => {
+  it.skipIf(!hasElfFixtures)('rejects tampered ELF provenance hashes and deterministically replays chain.sqlite3 after restart (spec/solana/index.md, "Provenance gate state machine")', async () => {
     const tempDir = makeTempDir("open-scouter-solana-");
     try {
       const badFixtures = path.join(tempDir, "bad-fixtures");
@@ -591,7 +619,7 @@ describe('Solana route verification and LiteSVM offline chain (spec/solana/index
     expect(rpcSendCalls).toBe(1);
   });
 
-  it('serves DexScreener, DeFiLlama, optional Birdeye enrichment, and offline/live PortfolioSnapshot via MarketResearchPort (spec/solana/index.md, "Route qualification vocabulary and ceiling minimum output")', async () => {
+  it.skipIf(!hasElfFixtures)('serves DexScreener, DeFiLlama, optional Birdeye enrichment, and offline/live PortfolioSnapshot via MarketResearchPort (spec/solana/index.md, "Route qualification vocabulary and ceiling minimum output")', async () => {
     const chain = await LocalChain.create("sol-to-usdc", { fixturesDir });
     const signer = generateEd25519Wallet();
     await chain.fundFixtureWallet(signer.wallet);
@@ -699,10 +727,16 @@ describe('Solana route verification and LiteSVM offline chain (spec/solana/index
     const rpcForPortfolio = new LiveSolanaRpcClient({
       fetchImpl: (_u, init) => {
         const rawBody = typeof init?.body === "string" ? init.body : "{}";
-        const body = JSON.parse(rawBody) as { method: string };
+        const body = JSON.parse(rawBody) as { method: string; params?: readonly unknown[] };
         if (body.method === "getBalance") {
           return Promise.resolve(
             new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: 2_000_000_000 } }), { status: 200 }),
+          );
+        }
+        const filter = body.params?.[1] as { readonly programId?: string } | undefined;
+        if (filter?.programId === TOKEN_2022_PROGRAM) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [] } }), { status: 200 }),
           );
         }
         return Promise.resolve(
@@ -792,6 +826,48 @@ describe('Solana route verification and LiteSVM offline chain (spec/solana/index
       };
       const instructions = params.programs.map((prog) => {
         const programAddressIndex = indexOf(prog);
+        if (prog === COMPUTE_BUDGET_PROGRAM) {
+          return {
+            programAddressIndex,
+            accountIndices: [],
+            data: new Uint8Array([2, 0x40, 0x0d, 0x03, 0x00]),
+          };
+        }
+        if (prog === ATA_PROGRAM) {
+          return {
+            programAddressIndex,
+            accountIndices: [
+              0,
+              indexOf(wsolAta),
+              0,
+              indexOf(WRAPPED_SOL_MINT),
+              indexOf(SYSTEM_PROGRAM),
+              indexOf(TOKEN_PROGRAM),
+            ],
+            data: new Uint8Array([1]),
+          };
+        }
+        if (prog === SYSTEM_PROGRAM) {
+          return {
+            programAddressIndex,
+            accountIndices: [0, indexOf(wsolAta)],
+            data: new Uint8Array([2, 0, 0, 0, 0x80, 0x96, 0x98, 0x00, 0, 0, 0, 0]),
+          };
+        }
+        if (prog === TOKEN_PROGRAM || prog === TOKEN_2022_PROGRAM) {
+          return {
+            programAddressIndex,
+            accountIndices: [indexOf(wsolAta)],
+            data: new Uint8Array([0x11]),
+          };
+        }
+        if (prog === MEMO_PROGRAM) {
+          return {
+            programAddressIndex,
+            accountIndices: [],
+            data: new TextEncoder().encode("ok"),
+          };
+        }
         const data =
           prog === JUPITER_PROGRAM
             ? (params.jupiterData ?? sharedAccountsRouteV2Data)
@@ -1236,5 +1312,907 @@ describe('Solana route verification and LiteSVM offline chain (spec/solana/index
     expect(() =>
       verifyGeneralBuildQuote(badThresholdBuild, WRAPPED_SOL_MINT, BONK_MINT, 100_000_000n, 50),
     ).toThrow(/understates ceiling minimum/i);
+  });
+
+  it('expands canonical token registry, derives non-SOL/USDC directions, guards prototype keys, and rejects fractional bps (spec/solana/index.md, "Natural-language swap intent qualification")', () => {
+    expect(KNOWN_TOKEN_REGISTRY.USDT.mint).toBe(USDT_MINT);
+    expect(KNOWN_TOKEN_REGISTRY.USDT.decimals).toBe(6);
+    expect(KNOWN_TOKEN_REGISTRY.RAY.mint).toBe(RAY_MINT);
+    expect(KNOWN_TOKEN_REGISTRY.ORCA.mint).toBe(ORCA_MINT);
+    expect(KNOWN_TOKEN_REGISTRY.WIF.mint).toBe(WIF_MINT);
+    expect(KNOWN_TOKEN_REGISTRY.JITOSOL.mint).toBe(JITOSOL_MINT);
+    expect(KNOWN_TOKEN_REGISTRY.JITOSOL.decimals).toBe(9);
+    expect(KNOWN_TOKEN_REGISTRY.MSOL.mint).toBe(MSOL_MINT);
+    expect(KNOWN_TOKEN_REGISTRY.BSOL.mint).toBe(BSOL_MINT);
+    expect(KNOWN_TOKEN_REGISTRY.PYTH.mint).toBe(PYTH_MINT);
+
+    expect(resolveTokenMint("constructor")).toBeNull();
+    expect(resolveTokenMint("toString")).toBeNull();
+    expect(resolveTokenMint("__proto__")).toBeNull();
+
+    const fractionalBps = parseNlSwapIntent("swap 0.1 SOL to USDC max 50.5 bps");
+    expect(fractionalBps.status).toBe("rejected");
+
+    const solToBonk = parseNlSwapIntent("swap 0.01 SOL to BONK max 50 bps");
+    expect(solToBonk.status).toBe("ready");
+    if (solToBonk.status === "ready") {
+      expect(solToBonk.intent.direction).toBe("sol-to-bonk");
+      expect(solToBonk.intent.venue).toBe("jupiter-v2-general");
+      expect(solToBonk.intent.inputAmountAtomic).toBe("10000000");
+    }
+
+    const solToJup = parseNlSwapIntent("swap 0.01 SOL to JUP max 50 bps");
+    expect(solToJup.status).toBe("ready");
+    if (solToJup.status === "ready") {
+      expect(solToJup.intent.direction).toBe("sol-to-jup");
+      expect(solToJup.intent.venue).toBe("jupiter-v2-general");
+    }
+
+    const jitosolToUsdt = parseNlSwapIntent("swap 1.5 JitoSOL to USDT max 30 bps");
+    expect(jitosolToUsdt.status).toBe("ready");
+    if (jitosolToUsdt.status === "ready") {
+      expect(jitosolToUsdt.intent.direction).toBe("jitosol-to-usdt");
+      expect(jitosolToUsdt.intent.inputMint).toBe(JITOSOL_MINT);
+      expect(jitosolToUsdt.intent.outputMint).toBe(USDT_MINT);
+      expect(jitosolToUsdt.intent.inputAmountAtomic).toBe("1500000000");
+    }
+
+    const unknownMint = generateEd25519Wallet().wallet;
+    expect(resolveTokenMint(unknownMint)?.decimals).toBeNull();
+    expect(extractUnknownInputMint(`swap 10 ${unknownMint} to SOL`)).toBe(unknownMint);
+    expect(extractUnknownInputMint("swap 0.1 SOL to BONK")).toBeNull();
+
+    const offlineClarify = parseNlSwapIntent(`swap 10 ${unknownMint} to SOL max 50 bps`);
+    expect(offlineClarify.status).toBe("clarify");
+    if (offlineClarify.status === "clarify") {
+      expect(offlineClarify.missingFields).toEqual(["inputMintDecimals"]);
+    }
+
+    const withOverride = parseNlSwapIntent(`swap 10 ${unknownMint} to SOL max 50 bps`, {
+      tokenDecimals: { [unknownMint]: 5 },
+    });
+    expect(withOverride.status).toBe("ready");
+    if (withOverride.status === "ready") {
+      expect(withOverride.intent.inputMint).toBe(unknownMint);
+      expect(withOverride.intent.inputAmountAtomic).toBe("1000000");
+      expect(withOverride.intent.direction).toBe(`${unknownMint.slice(0, 6).toLowerCase()}-to-sol`);
+    }
+  });
+
+  it('compiles live-shaped Jupiter v2 builds with RPC-verified ALTs, verifies simulation deltas, and rejects tampered ALTs or silent drains (spec/solana/index.md, "Natural-language swap intent qualification")', async () => {
+    const taker = generateEd25519Wallet().wallet;
+    const lookupTableAddr = generateEd25519Wallet().wallet;
+    const poolAddr = generateEd25519Wallet().wallet;
+    const spoofedPoolAddr = generateEd25519Wallet().wallet;
+    const vaultA = generateEd25519Wallet().wallet;
+    const vaultB = generateEd25519Wallet().wallet;
+    const wsolAta = generateEd25519Wallet().wallet;
+    const bonkAta = generateEd25519Wallet().wallet;
+    const usdcAta = generateEd25519Wallet().wallet;
+    const blockhashBytes = Array.from({ length: 32 }, (_, idx) => (idx + 7) % 256);
+
+    const sharedRouteData = new Uint8Array(24);
+    sharedRouteData.set(JUPITER_ROUTE_DISCRIMINATORS.shared_accounts_route_v2, 0);
+    sharedRouteData[8] = 2;
+
+    const cuPriceData = new Uint8Array(9);
+    cuPriceData[0] = 3;
+    new DataView(cuPriceData.buffer).setBigUint64(1, 50_300n, true);
+
+    const build: FixtureBuild = {
+      taker,
+      inputMint: WRAPPED_SOL_MINT,
+      outputMint: BONK_MINT,
+      inAmount: "10000000",
+      outAmount: "33510000000",
+      otherAmountThreshold: "33342450000",
+      swapMode: "ExactIn",
+      slippageBps: 50,
+      routePlan: [
+        {
+          bps: 10000,
+          swapInfo: {
+            ammKey: poolAddr,
+            label: "Raydium CLMM",
+            inputMint: WRAPPED_SOL_MINT,
+            outputMint: BONK_MINT,
+            inAmount: "10000000",
+            outAmount: "33510000000",
+          },
+        },
+      ],
+      computeBudgetInstructions: [
+        {
+          programId: COMPUTE_BUDGET_PROGRAM,
+          accounts: [],
+          data: Buffer.from([2, 0x40, 0x0d, 0x03, 0x00]).toString("base64"),
+        },
+        {
+          programId: COMPUTE_BUDGET_PROGRAM,
+          accounts: [],
+          data: Buffer.from(cuPriceData).toString("base64"),
+        },
+      ],
+      setupInstructions: [
+        {
+          programId: ATA_PROGRAM,
+          accounts: [
+            { pubkey: taker, isSigner: true, isWritable: true },
+            { pubkey: wsolAta, isSigner: false, isWritable: true },
+            { pubkey: taker, isSigner: false, isWritable: false },
+            { pubkey: WRAPPED_SOL_MINT, isSigner: false, isWritable: false },
+            { pubkey: SYSTEM_PROGRAM, isSigner: false, isWritable: false },
+            { pubkey: TOKEN_PROGRAM, isSigner: false, isWritable: false },
+          ],
+          data: Buffer.from([1]).toString("base64"),
+        },
+        {
+          programId: SYSTEM_PROGRAM,
+          accounts: [
+            { pubkey: taker, isSigner: true, isWritable: true },
+            { pubkey: wsolAta, isSigner: false, isWritable: true },
+          ],
+          data: Buffer.from([2, 0, 0, 0, 0x80, 0x96, 0x98, 0x00, 0, 0, 0, 0]).toString("base64"),
+        },
+        {
+          programId: ATA_PROGRAM,
+          accounts: [
+            { pubkey: taker, isSigner: true, isWritable: true },
+            { pubkey: bonkAta, isSigner: false, isWritable: true },
+            { pubkey: taker, isSigner: false, isWritable: false },
+            { pubkey: BONK_MINT, isSigner: false, isWritable: false },
+            { pubkey: SYSTEM_PROGRAM, isSigner: false, isWritable: false },
+            { pubkey: TOKEN_PROGRAM, isSigner: false, isWritable: false },
+          ],
+          data: Buffer.from([1]).toString("base64"),
+        },
+      ],
+      swapInstruction: {
+        programId: JUPITER_PROGRAM,
+        accounts: [
+          { pubkey: taker, isSigner: true, isWritable: true },
+          { pubkey: wsolAta, isSigner: false, isWritable: true },
+          { pubkey: bonkAta, isSigner: false, isWritable: true },
+          { pubkey: poolAddr, isSigner: false, isWritable: true },
+          { pubkey: vaultA, isSigner: false, isWritable: true },
+          { pubkey: vaultB, isSigner: false, isWritable: true },
+        ],
+        data: Buffer.from(sharedRouteData).toString("base64"),
+      },
+      cleanupInstruction: {
+        programId: TOKEN_PROGRAM,
+        accounts: [
+          { pubkey: wsolAta, isSigner: false, isWritable: true },
+          { pubkey: taker, isSigner: false, isWritable: true },
+          { pubkey: taker, isSigner: true, isWritable: false },
+        ],
+        data: Buffer.from([0x09]).toString("base64"),
+      },
+      addressesByLookupTableAddress: {
+        [lookupTableAddr]: [poolAddr, vaultA, vaultB],
+      },
+      blockhashWithMetadata: {
+        blockhash: blockhashBytes,
+        lastValidBlockHeight: 450_000_000,
+      },
+    };
+
+    const decodedBlockhash = decodeBuildBlockhash(build);
+    expect(decodedBlockhash).not.toBeNull();
+    const compiled = compileJupiterBuildToV0Message(build, taker, decodedBlockhash!);
+    const decodedMsg = decodeCanonicalMessage(compiled.messageBytes);
+    expect(decodedMsg.version).toBe(0);
+    if (decodedMsg.version === 0) {
+      expect(decodedMsg.addressTableLookups?.length).toBe(1);
+    }
+    expect(compiled.resolvedAccounts).toContain(poolAddr);
+
+    const inspected = inspectGeneralSwapMessage({
+      messageBytes: compiled.messageBytes,
+      lookupTables: compiled.lookupTables,
+      expectedOwner: taker,
+    });
+    expect(inspected.signer).toBe(taker);
+    expect(inspected.routeKinds).toEqual(["shared_accounts_route_v2"]);
+    expect(inspected.estimatedFeeLamports).toBe(15_060n);
+
+    const ataRent = 1_488_440n;
+    const fee = 15_060n;
+    const minBonk = BigInt(computeMinimumOutputCeil(33_510_000_000, 50));
+    expect(minBonk).toBe(33_342_450_000n);
+    const usdcDataBase64 = Buffer.from(
+      encodeSplTokenAccountData(USDC_MINT, taker, 50_000_000n),
+    ).toString("base64");
+    const bonkPostDataBase64 = Buffer.from(
+      encodeSplTokenAccountData(BONK_MINT, taker, 33_510_000_000n),
+    ).toString("base64");
+
+    let drainUsdcInSim = false;
+    let tamperAltOnChain = false;
+    const jupClient = new LiveJupiterClient({
+      fetchImpl: () =>
+        Promise.resolve(
+          new Response(JSON.stringify(build), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        ),
+    });
+    const rpcClient = new LiveSolanaRpcClient({
+      fetchImpl: (_input, init) => {
+        const body = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
+          readonly method: string;
+          readonly params: readonly unknown[];
+        };
+        if (body.method === "getBalance") {
+          return Promise.resolve(
+            new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: 40_000_000 } }), {
+              status: 200,
+            }),
+          );
+        }
+        if (body.method === "getTokenAccountsByOwner") {
+          const filter = body.params[1] as { readonly programId?: string };
+          if (filter.programId === TOKEN_PROGRAM) {
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  result: {
+                    value: [
+                      {
+                        pubkey: usdcAta,
+                        account: {
+                          lamports: Number(ataRent),
+                          owner: TOKEN_PROGRAM,
+                          executable: false,
+                          data: [usdcDataBase64, "base64"],
+                        },
+                      },
+                    ],
+                  },
+                }),
+                { status: 200 },
+              ),
+            );
+          }
+          return Promise.resolve(
+            new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [] } }), {
+              status: 200,
+            }),
+          );
+        }
+        if (body.method === "simulateTransaction") {
+          const config = body.params[1] as {
+            readonly commitment?: string;
+            readonly sigVerify?: boolean;
+            readonly replaceRecentBlockhash?: boolean;
+            readonly accounts?: { readonly addresses: readonly string[] };
+          };
+          expect(config.commitment).toBe("confirmed");
+          expect(config.sigVerify).toBe(false);
+          expect(config.replaceRecentBlockhash).toBe(true);
+          const requested = config.accounts?.addresses ?? [];
+          const accounts = requested.map((addr) => {
+            if (addr === taker) {
+              return {
+                lamports: Number(40_000_000n - 10_000_000n - fee - ataRent),
+                owner: SYSTEM_PROGRAM,
+                executable: false,
+                data: ["", "base64"],
+              };
+            }
+            if (addr === bonkAta) {
+              return {
+                lamports: Number(ataRent),
+                owner: TOKEN_PROGRAM,
+                executable: false,
+                data: [bonkPostDataBase64, "base64"],
+              };
+            }
+            if (addr === usdcAta) {
+              const amount = drainUsdcInSim ? 49_999_999n : 50_000_000n;
+              return {
+                lamports: Number(ataRent),
+                owner: TOKEN_PROGRAM,
+                executable: false,
+                data: [
+                  Buffer.from(encodeSplTokenAccountData(USDC_MINT, taker, amount)).toString("base64"),
+                  "base64",
+                ],
+              };
+            }
+            return null;
+          });
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                result: {
+                  value: {
+                    err: null,
+                    logs: ["Program JUP6... success"],
+                    unitsConsumed: 120_000,
+                    accounts,
+                  },
+                },
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+        if (body.method === "getAccountInfo") {
+          const mint = String(body.params[0]);
+          const isT22 = mint === JUP_MINT;
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                result: {
+                  value: {
+                    owner: isT22 ? TOKEN_2022_PROGRAM : TOKEN_PROGRAM,
+                    data: { parsed: { type: "mint", info: { decimals: isT22 ? 8 : 5 } } },
+                  },
+                },
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+        if (body.method === "getMultipleAccounts") {
+          const addrs = body.params[0] as readonly string[];
+          const altEntries = tamperAltOnChain
+            ? [spoofedPoolAddr, vaultA, vaultB]
+            : [poolAddr, vaultA, vaultB];
+          const altBase64 = Buffer.from(encodeAddressLookupTableData(altEntries)).toString("base64");
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                result: {
+                  value: addrs.map((addr) => {
+                    if (addr === taker) {
+                      return { lamports: 40_000_000, owner: SYSTEM_PROGRAM, executable: false, data: ["", "base64"] };
+                    }
+                    if (addr === lookupTableAddr) {
+                      return {
+                        lamports: 1_000_000,
+                        owner: ADDRESS_LOOKUP_TABLE_PROGRAM,
+                        executable: false,
+                        data: [altBase64, "base64"],
+                      };
+                    }
+                    return null;
+                  }),
+                },
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+        return Promise.resolve(new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: null }), { status: 200 }));
+      },
+    });
+
+    expect(await rpcClient.getMintDecimals(BONK_MINT)).toBe(5);
+    expect(await rpcClient.getMintDecimals(JUP_MINT)).toBe(8);
+    const multi = await rpcClient.getMultipleAccounts([taker, bonkAta]);
+    expect(multi[taker]?.lamports).toBe(40_000_000n);
+    expect(multi[bonkAta]).toBeNull();
+    const allOwned: readonly RpcAccountInfo[] = await rpcClient.getAllTokenAccountsByOwner(taker);
+    expect(allOwned).toHaveLength(1);
+    expect(allOwned[0]?.pubkey).toBe(usdcAta);
+
+    const verified = await verifyLiveGeneralJupiterSwap({
+      jupiter: jupClient,
+      rpc: rpcClient,
+      taker,
+      inputMint: WRAPPED_SOL_MINT,
+      outputMint: BONK_MINT,
+      amountAtomic: "10000000",
+      slippageBps: 50,
+    });
+    expect(verified.mainnetSendEnabled).toBe(false);
+    expect(verified.grant[GOVERNED_SOLANA_SIGNING_GRANT_BRAND]).toBe(true);
+    expect(verified.grant.broadcast).toBe(false);
+    expect(verified.grant.verificationTier).toBe("general-jupiter-sim");
+    expect(verified.simulationProof.inputSpentAtomic).toBe(10_000_000n);
+    expect(verified.simulationProof.outputReceivedAtomic).toBe(33_510_000_000n);
+    expect(verified.simulationProof.effectiveFeeLamports).toBe(fee);
+    expect(verified.simulationProof.rentLockedDeltaLamports).toBe(ataRent);
+    expect(verified.unitsConsumed).toBe(120_000);
+
+    tamperAltOnChain = true;
+    await expect(
+      verifyLiveGeneralJupiterSwap({
+        jupiter: jupClient,
+        rpc: rpcClient,
+        taker,
+        inputMint: WRAPPED_SOL_MINT,
+        outputMint: BONK_MINT,
+        amountAtomic: "10000000",
+        slippageBps: 50,
+      }),
+    ).rejects.toThrow(/disagrees with on-chain/i);
+    tamperAltOnChain = false;
+
+    drainUsdcInSim = true;
+    await expect(
+      verifyLiveGeneralJupiterSwap({
+        jupiter: jupClient,
+        rpc: rpcClient,
+        taker,
+        inputMint: WRAPPED_SOL_MINT,
+        outputMint: BONK_MINT,
+        amountAtomic: "10000000",
+        slippageBps: 50,
+      }),
+    ).rejects.toThrow(/unrelated owner token account/i);
+
+    const badSimVerify = () =>
+      verifyGeneralSwapSimulationDeltas(
+        [{ pubkey: taker, lamports: 40_000_000n, owner: SYSTEM_PROGRAM }],
+        [
+          { pubkey: taker, lamports: 29_984_940n, owner: SYSTEM_PROGRAM },
+          {
+            pubkey: bonkAta,
+            lamports: ataRent,
+            owner: TOKEN_PROGRAM,
+            data: encodeSplTokenAccountData(BONK_MINT, taker, minBonk - 1n),
+          },
+        ],
+        {
+          owner: taker,
+          inputMint: WRAPPED_SOL_MINT,
+          outputMint: BONK_MINT,
+          maxInputAmountAtomic: 10_000_000n,
+          quotedOutputAtomic: 33_510_000_000n,
+          slippageBps: 50,
+        },
+      );
+    expect(badSimVerify).toThrow(/below ceiling minimum/i);
+  });
+
+  it('rejects SPL delegate/authority/freeze/assign mutations, rogue companion instructions, and unexpected unrelated account closures (spec/solana/index.md, "Natural-language swap intent qualification")', () => {
+    const owner = generateEd25519Wallet().wallet;
+    const attacker = generateEd25519Wallet().wallet;
+    const wsolAta = generateEd25519Wallet().wallet;
+    const bonkAta = generateEd25519Wallet().wallet;
+    const usdcAta = generateEd25519Wallet().wallet;
+    const routeData = new Uint8Array(24);
+    routeData.set(JUPITER_ROUTE_DISCRIMINATORS.shared_accounts_route_v2, 0);
+
+    function makeMsgWithCompanion(
+      programId: string,
+      accounts: readonly string[],
+      data: Uint8Array,
+    ): Uint8Array {
+      const staticAccounts: string[] = [owner];
+      const idx = (key: string): number => {
+        const existing = staticAccounts.indexOf(key);
+        if (existing !== -1) return existing;
+        staticAccounts.push(key);
+        return staticAccounts.length - 1;
+      };
+      const compiled: CompiledMessageWithLifetime = {
+        version: 0,
+        header: {
+          numSignerAccounts: 1,
+          numReadonlySignerAccounts: 0,
+          numReadonlyNonSignerAccounts: staticAccounts.length - 1,
+        },
+        staticAccounts: [],
+        lifetimeToken: "BH11111111111111111111111111111111111111111",
+        instructions: [
+          {
+            programAddressIndex: idx(programId),
+            accountIndices: accounts.map(idx),
+            data,
+          },
+          {
+            programAddressIndex: idx(JUPITER_PROGRAM),
+            accountIndices: [0],
+            data: routeData,
+          },
+        ],
+      };
+      return new Uint8Array(
+        getCompiledTransactionMessageEncoder().encode({
+          ...compiled,
+          staticAccounts: staticAccounts.map((k) => address(k)),
+        }),
+      );
+    }
+
+    const badCompanions: Array<{
+      readonly programId: string;
+      readonly accounts: readonly string[];
+      readonly data: Uint8Array;
+    }> = [
+      { programId: TOKEN_PROGRAM, accounts: [usdcAta, attacker, owner], data: new Uint8Array([0x04, 1, 0, 0, 0, 0, 0, 0, 0]) },
+      { programId: TOKEN_PROGRAM, accounts: [usdcAta, USDC_MINT, attacker, owner], data: new Uint8Array([0x0d, 1, 0, 0, 0, 0, 0, 0, 0, 6]) },
+      { programId: TOKEN_PROGRAM, accounts: [usdcAta, owner], data: new Uint8Array([0x06, 2, 1]) },
+      { programId: TOKEN_PROGRAM, accounts: [usdcAta, USDC_MINT, owner], data: new Uint8Array([0x0a]) },
+      { programId: TOKEN_PROGRAM, accounts: [wsolAta, attacker, owner], data: new Uint8Array([0x09]) },
+      { programId: SYSTEM_PROGRAM, accounts: [owner], data: new Uint8Array(36).fill(1, 0, 1) },
+      {
+        programId: ATA_PROGRAM,
+        accounts: [owner, wsolAta, attacker, WRAPPED_SOL_MINT, SYSTEM_PROGRAM, TOKEN_PROGRAM],
+        data: new Uint8Array([1]),
+      },
+    ];
+    for (const bad of badCompanions) {
+      const msg = makeMsgWithCompanion(bad.programId, bad.accounts, bad.data);
+      expect(() => inspectGeneralSwapMessage({ messageBytes: msg, expectedOwner: owner })).toThrow();
+    }
+
+    const ataRent = 2_039_280n;
+    const fee = 15_000n;
+    const expected = {
+      owner,
+      inputMint: WRAPPED_SOL_MINT,
+      outputMint: BONK_MINT,
+      maxInputAmountAtomic: 100_000_000n,
+      quotedOutputAtomic: 50_000_000_000n,
+      slippageBps: 50,
+      feeLamports: fee,
+    };
+    const pre: SimulationAccountState[] = [
+      { pubkey: owner, lamports: 5_000_000_000n, owner: SYSTEM_PROGRAM },
+      {
+        pubkey: usdcAta,
+        lamports: ataRent,
+        owner: TOKEN_PROGRAM,
+        data: encodeSplTokenAccountData(USDC_MINT, owner, 50_000_000n),
+      },
+    ];
+    const validPost: SimulationAccountState[] = [
+      { pubkey: owner, lamports: 5_000_000_000n - 100_000_000n - fee - ataRent, owner: SYSTEM_PROGRAM },
+      {
+        pubkey: bonkAta,
+        lamports: ataRent,
+        owner: TOKEN_PROGRAM,
+        data: encodeSplTokenAccountData(BONK_MINT, owner, 49_750_000_000n),
+      },
+      {
+        pubkey: usdcAta,
+        lamports: ataRent,
+        owner: TOKEN_PROGRAM,
+        data: encodeSplTokenAccountData(USDC_MINT, owner, 50_000_000n),
+      },
+    ];
+
+    expect(() =>
+      verifyGeneralSwapSimulationDeltas(
+        pre,
+        validPost.map((a) =>
+          a.pubkey === usdcAta
+            ? {
+                ...a,
+                data: encodeSplTokenAccountData(USDC_MINT, owner, 50_000_000n, 165, {
+                  delegate: attacker,
+                  delegatedAmount: 50_000_000n,
+                }),
+              }
+            : a,
+        ),
+        expected,
+      ),
+    ).toThrow(/delegate/i);
+
+    expect(() =>
+      verifyGeneralSwapSimulationDeltas(
+        pre,
+        validPost.map((a) =>
+          a.pubkey === bonkAta
+            ? {
+                ...a,
+                data: encodeSplTokenAccountData(BONK_MINT, owner, 49_750_000_000n, 165, {
+                  closeAuthority: attacker,
+                }),
+              }
+            : a,
+        ),
+        expected,
+      ),
+    ).toThrow(/closeAuthority/i);
+
+    expect(() =>
+      verifyGeneralSwapSimulationDeltas(
+        pre,
+        validPost.map((a) =>
+          a.pubkey === usdcAta
+            ? {
+                ...a,
+                data: encodeSplTokenAccountData(USDC_MINT, owner, 50_000_000n, 165, {
+                  state: "frozen",
+                }),
+              }
+            : a,
+        ),
+        expected,
+      ),
+    ).toThrow(/frozen/i);
+
+    expect(() =>
+      verifyGeneralSwapSimulationDeltas(
+        pre,
+        validPost.map((a) => (a.pubkey === owner ? { ...a, owner: attacker } : a)),
+        expected,
+      ),
+    ).toThrow(/program ownership was mutated/i);
+
+    expect(() =>
+      verifyGeneralSwapSimulationDeltas(
+        pre,
+        validPost.filter((a) => a.pubkey !== usdcAta),
+        expected,
+      ),
+    ).toThrow(/Unexpected closure of unrelated owner token account/i);
+
+    expect(() =>
+      verifyGeneralSwapSimulationDeltas(
+        pre,
+        validPost.map((a) => (a.pubkey === owner ? { ...a, lamports: BigInt(a.lamports) - 1n } : a)),
+        expected,
+      ),
+    ).toThrow(/exceeds maximum/i);
+  });
+
+  it('guards BigInt slippage precision, journal rollback errors, RPC/Jupiter URL safety, watch caps, and Token-2022 bounded market research (spec/solana/index.md, "Route qualification vocabulary and ceiling minimum output")', async () => {
+    expect(minimumOutputBigInt(1_000_000_000_000n, 50)).toBe(995_000_000_000n);
+    expect(minimumOutputBigInt(10_000_000_000_000_001n, 50)).toBe(9_950_000_000_000_001n);
+
+    const memDb = new DatabaseSync(":memory:");
+    expect(() =>
+      runJournalTx(memDb, () => {
+        memDb.close();
+        throw new Error("primary-journal-failure");
+      }),
+    ).toThrow("primary-journal-failure");
+
+    expect(() => new LiveJupiterClient({ baseUrl: "http://evil.example/swap" })).toThrow(/https: or loopback/i);
+    expect(() => new LiveSolanaRpcClient({ rpcUrl: "http://evil.example/rpc" })).toThrow(/https: or loopback/i);
+    const localRpc = new LiveSolanaRpcClient({
+      rpcUrl: "http://127.0.0.1:8899/?api-key=top-secret-rpc-key",
+      fetchImpl: () => Promise.reject(new Error("connect ECONNREFUSED http://127.0.0.1:8899/?api-key=top-secret-rpc-key")),
+    });
+    await expect(localRpc.getBlockHeight()).rejects.toThrow(/ECONNREFUSED http:\/\/127\.0\.0\.1:8899\//);
+    await expect(localRpc.getBlockHeight()).rejects.not.toThrow(/top-secret-rpc-key/);
+
+    const malformedRpc = new LiveSolanaRpcClient({
+      fetchImpl: () => Promise.resolve(new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: "not-array" } }), { status: 200 })),
+    });
+    const wallet = generateEd25519Wallet().wallet;
+    await expect(malformedRpc.getTokenAccountsByOwner(wallet)).rejects.toThrow(/Malformed getTokenAccountsByOwner/i);
+    await expect(malformedRpc.getAllTokenAccountsByOwner(wallet)).rejects.toThrow(/Malformed getTokenAccountsByOwner/i);
+
+    const exactOutData = new Uint8Array(24);
+    exactOutData.set(JUPITER_ROUTE_DISCRIMINATORS.exact_out_route_v2, 0);
+    const mismatchedBuild: FixtureBuild = {
+      taker: wallet,
+      inputMint: WRAPPED_SOL_MINT,
+      outputMint: BONK_MINT,
+      inAmount: "10000000",
+      outAmount: "50000000",
+      otherAmountThreshold: "49750000",
+      swapMode: "ExactIn",
+      slippageBps: 50,
+      routePlan: [],
+      swapInstruction: {
+        programId: JUPITER_PROGRAM,
+        accounts: [{ pubkey: wallet, isSigner: true, isWritable: true }],
+        data: Buffer.from(exactOutData).toString("base64"),
+      },
+      addressesByLookupTableAddress: {},
+    };
+    expect(() =>
+      verifyGeneralBuildQuote(mismatchedBuild, WRAPPED_SOL_MINT, BONK_MINT, 10_000_000n, 50, wallet),
+    ).toThrow(/non-ExactIn Jupiter route discriminator/i);
+
+    const validRouteData = new Uint8Array(24);
+    validRouteData.set(JUPITER_ROUTE_DISCRIMINATORS.shared_accounts_route_v2, 0);
+    expect(() =>
+      verifyGeneralBuildQuote(
+        {
+          ...mismatchedBuild,
+          swapInstruction: {
+            ...mismatchedBuild.swapInstruction,
+            data: Buffer.from(validRouteData).toString("base64"),
+          },
+        },
+        WRAPPED_SOL_MINT,
+        BONK_MINT,
+        10_000_000n,
+        50,
+        generateEd25519Wallet().wallet,
+      ),
+    ).toThrow(/taker does not match/i);
+
+    const token2022Mint = generateEd25519Wallet().wallet;
+    const t22Rpc = new LiveSolanaRpcClient({
+      fetchImpl: (_u, init) => {
+        const body = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
+          method: string;
+          params?: readonly unknown[];
+        };
+        if (body.method === "getBalance") {
+          return Promise.resolve(new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: 1_000_000_000 } }), { status: 200 }));
+        }
+        const filter = body.params?.[1] as { readonly programId?: string } | undefined;
+        const mint = filter?.programId === TOKEN_2022_PROGRAM ? token2022Mint : USDC_MINT;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              result: {
+                value: [
+                  {
+                    account: {
+                      data: {
+                        parsed: {
+                          info: {
+                            mint,
+                            tokenAmount: { amount: "10000000", decimals: 6, uiAmountString: "10" },
+                          },
+                        },
+                      },
+                    },
+                  },
+                ],
+              },
+            }),
+            { status: 200 },
+          ),
+        );
+      },
+    });
+    const t22Market = makeMarketResearchHandle({
+      rpc: t22Rpc,
+      birdeyeApiKey: "",
+      fetchImpl: (input) => {
+        const url = String(input);
+        const mint = url.includes(token2022Mint) ? token2022Mint : WRAPPED_SOL_MINT;
+        const priceUsd = mint === token2022Mint ? "2.5" : "100";
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              pairs: [
+                {
+                  chainId: "solana",
+                  dexId: "raydium",
+                  pairAddress: "pool-1",
+                  baseToken: { address: mint, symbol: mint === WRAPPED_SOL_MINT ? "SOL" : "T22" },
+                  priceUsd,
+                  liquidity: { usd: 1_000_000 },
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+        );
+      },
+    });
+    const t22Portfolio = await Effect.runPromise(t22Market.getPortfolioSnapshot(wallet, "live-rpc"));
+    expect(t22Portfolio.tokens.some((t) => t.mint === token2022Mint && t.valueUsd === 25)).toBe(true);
+    expect(t22Portfolio.totalValueUsd).toBeCloseTo(135, 2);
+
+    const extraTokenAtas = Array.from({ length: 149 }, () => generateEd25519Wallet().wallet);
+    const targetDrainedAta = generateEd25519Wallet().wallet;
+    const all150Atas = [...extraTokenAtas, targetDrainedAta];
+    const bonkOutAta = generateEd25519Wallet().wallet;
+    const prioritizedBuild: FixtureBuild = {
+      ...mismatchedBuild,
+      swapInstruction: {
+        programId: JUPITER_PROGRAM,
+        accounts: [
+          { pubkey: wallet, isSigner: true, isWritable: true },
+          { pubkey: bonkOutAta, isSigner: false, isWritable: true },
+          { pubkey: targetDrainedAta, isSigner: false, isWritable: true },
+        ],
+        data: Buffer.from(validRouteData).toString("base64"),
+      },
+      blockhashWithMetadata: {
+        blockhash: Array.from({ length: 32 }, (_, idx) => (idx + 3) % 256),
+        lastValidBlockHeight: 100,
+      },
+    };
+    const preUsdcData = encodeSplTokenAccountData(USDC_MINT, wallet, 100n);
+    const drainedUsdcData = encodeSplTokenAccountData(USDC_MINT, wallet, 99n);
+    const bonkOutData = encodeSplTokenAccountData(BONK_MINT, wallet, 50_000_000n);
+    await expect(
+      verifyLiveGeneralJupiterSwap({
+        jupiter: {
+          getGeneralBuild: () =>
+            Promise.resolve({
+              build: prioritizedBuild,
+              decoded: verifyGeneralBuildQuote(prioritizedBuild, WRAPPED_SOL_MINT, BONK_MINT, 10_000_000n, 50, wallet),
+              preview: {
+                venue: "jupiter-v2-general",
+                verificationTier: "general-jupiter-sim",
+                routeLabels: [],
+                inputMint: WRAPPED_SOL_MINT,
+                outputMint: BONK_MINT,
+                inputAmountAtomic: "10000000",
+                quotedOutputAtomic: "50000000",
+                minimumOutputAtomic: "49750000",
+                slippageBps: 50,
+                mainnetSendEnabled: false,
+                fetchedAt: new Date(1_700_000_000_000).toISOString(),
+              },
+              verificationTier: "general-jupiter-sim",
+            }),
+        },
+        rpc: {
+          getLatestBlockhash: () =>
+            Promise.resolve({ blockhash: "BH11111111111111111111111111111111111111111", lastValidBlockHeight: 100 }),
+          getBalance: () => Promise.resolve(1_000_000_000n),
+          getAllTokenAccountsByOwner: () =>
+            Promise.resolve(
+              all150Atas.map((pubkey) => ({
+                pubkey,
+                lamports: 2_039_280n,
+                owner: TOKEN_PROGRAM,
+                executable: false,
+                dataBase64: Buffer.from(preUsdcData).toString("base64"),
+              })),
+            ),
+          getMultipleAccounts: () => Promise.resolve({}),
+          simulateTransactionWithAccounts: (_wire, addresses) => {
+            expect(addresses.length).toBeLessThanOrEqual(128);
+            expect(addresses).toContain(targetDrainedAta);
+            const accounts: Record<string, RpcAccountInfo | null> = {};
+            for (const addr of addresses) {
+              if (addr === wallet) {
+                accounts[addr] = {
+                  pubkey: addr,
+                  lamports: 1_000_000_000n - 10_000_000n - 5_000n - 2_039_280n,
+                  owner: SYSTEM_PROGRAM,
+                  executable: false,
+                  dataBase64: "",
+                };
+              } else if (addr === bonkOutAta) {
+                accounts[addr] = {
+                  pubkey: addr,
+                  lamports: 2_039_280n,
+                  owner: TOKEN_PROGRAM,
+                  executable: false,
+                  dataBase64: Buffer.from(bonkOutData).toString("base64"),
+                };
+              } else if (addr === targetDrainedAta) {
+                accounts[addr] = {
+                  pubkey: addr,
+                  lamports: 2_039_280n,
+                  owner: TOKEN_PROGRAM,
+                  executable: false,
+                  dataBase64: Buffer.from(drainedUsdcData).toString("base64"),
+                };
+              } else if (extraTokenAtas.includes(addr as WalletAddress)) {
+                accounts[addr] = {
+                  pubkey: addr,
+                  lamports: 2_039_280n,
+                  owner: TOKEN_PROGRAM,
+                  executable: false,
+                  dataBase64: Buffer.from(preUsdcData).toString("base64"),
+                };
+              } else {
+                accounts[addr] = null;
+              }
+            }
+            return Promise.resolve({ err: null, logs: [], unitsConsumed: 1, accounts });
+          },
+        },
+        taker: wallet,
+        inputMint: WRAPPED_SOL_MINT,
+        outputMint: BONK_MINT,
+        amountAtomic: "10000000",
+        slippageBps: 50,
+      }),
+    ).rejects.toThrow(/unrelated owner token account/i);
   });
 });

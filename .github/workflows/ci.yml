@@ -34,17 +34,22 @@ jobs:
         run: pnpm build
 
       - name: Typecheck workspace
-        run: pnpm -r typecheck
+        run: |
+          pnpm typecheck
+          pnpm -r typecheck
 
-      - name: Lint workspace
-        run: pnpm lint
+      - name: Lint and design-system checks
+        run: |
+          pnpm lint
+          pnpm --filter @repo/design-system check
+          pnpm --filter @repo/ui gen
 
       - name: Run unit and airgap verification tests
         run: |
           if [ -f fixtures/JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4.elf.gz ] && [ -f fixtures/whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc.elf.gz ]; then
             pnpm -r test
           else
-            pnpm --filter @open-scouter/auth --filter @open-scouter/custody --filter @open-scouter/agent --filter @open-scouter/web test
-            pnpm --filter @open-scouter/solana exec vitest run test/jupiter-general.test.ts
-            pnpm --filter @open-scouter/cli exec vitest run test/cli.test.ts -t "market command|quote command|mcp command"
+            pnpm --filter @open-scouter/core --filter @repo/ui --filter @open-scouter/auth --filter @open-scouter/custody --filter @open-scouter/agent --filter @open-scouter/web test
+            pnpm --filter @open-scouter/solana exec vitest run test/solana.test.ts -t "qualifies natural-language|verifies general-jupiter-sim|expands canonical token registry|compiles live-shaped Jupiter v2|rejects SPL delegate|guards BigInt slippage"
+            pnpm --filter @open-scouter/cli exec vitest run test/cli.test.ts -t "lists commands|market command|quote command|mcp command"
           fi

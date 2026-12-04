@@ -11,7 +11,7 @@ export const REVIEW_SECURITY_HEADERS: Readonly<Record<string, string>> = Object.
   "Referrer-Policy": "no-referrer",
   "X-Content-Type-Options": "nosniff",
   "Content-Security-Policy":
-    "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
 })
 
 export interface LoopbackGuardInput {
@@ -27,6 +27,7 @@ export type LoopbackGuardResult =
   | { readonly ok: false; readonly status: 400 | 403; readonly error: string }
 
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"])
+const CONTENT_LENGTH_RE = /^\d+$/
 
 export function isLoopbackOrigin(origin: string): boolean {
   try {
@@ -77,12 +78,17 @@ export function validateJsonRequestBody(input: {
   readonly maxBytes?: number
 }): JsonBodyValidationResult {
   const maxBytes = input.maxBytes ?? 4096
-  if (!input.contentType || !input.contentType.startsWith("application/json")) {
+  const mediaType = input.contentType?.split(";")[0]?.trim().toLowerCase() ?? ""
+  if (mediaType !== "application/json") {
     return { ok: false, status: 415, error: "Expected JSON" }
   }
   if (input.contentLengthHeader !== undefined && input.contentLengthHeader !== null) {
-    const declared = Number(input.contentLengthHeader)
-    if (!Number.isFinite(declared) || declared > maxBytes) {
+    const trimmed = input.contentLengthHeader.trim()
+    if (!CONTENT_LENGTH_RE.test(trimmed)) {
+      return { ok: false, status: 400, error: "Invalid Content-Length" }
+    }
+    const declared = Number(trimmed)
+    if (!Number.isSafeInteger(declared) || declared > maxBytes) {
       return { ok: false, status: 413, error: "Request too large" }
     }
   }

@@ -16,7 +16,7 @@ Open Scouter's agent runtime and plugin interface (`packages/agent`, `@elizaos/p
 
 ## VibeStack attribution
 
-Open Scouter's specification-first monorepo architecture, formal verification pipeline (Quint, Dafny, LemmaScript, conformance drivers, Bombadil UI exploration), and Effect 4 / VibeLang tooling are built on [VibeStack](https://github.com/lalalune/vibestack) `v0.2.1` (MIT licensed).
+Open Scouter's specification-first monorepo architecture, formal verification pipeline (Quint, Dafny, LemmaScript, conformance drivers, Bombadil UI exploration), and Effect 4 / VibeLang tooling are built on [VibeStack](https://github.com/lalalune/vibestack) `v0.3.0` (MIT licensed).
 
 ## agent-deeplinks attribution
 

@@ -139,6 +139,51 @@ export async function loadOrInitActivationWatermark(
   return initial
 }
 
+const MAX_TELEGRAM_DOWNLOAD_BYTES = 4 * 1024 * 1024
+
+async function readBoundedResponseBytes(
+  response: Response,
+  maxBytes: number,
+): Promise<Uint8Array> {
+  const declared = Number(response.headers.get("content-length") ?? "")
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw new Error("Photo size exceeds allowed bounds")
+  }
+  if (!response.body) {
+    const bytes = new Uint8Array(await response.arrayBuffer())
+    if (bytes.byteLength > maxBytes) {
+      throw new Error("Photo size exceeds allowed bounds")
+    }
+    return bytes
+  }
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const readResult = await reader.read()
+      if (readResult.done) break
+      const chunk: unknown = readResult.value
+      if (!(chunk instanceof Uint8Array)) continue
+      total += chunk.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new Error("Photo size exceeds allowed bounds")
+      }
+      chunks.push(chunk)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return merged
+}
+
 export function createTelegrafTransport(options: {
   readonly botToken: string
   readonly apiRoot?: string
@@ -193,7 +238,7 @@ export function createTelegrafTransport(options: {
       }
       const mimeType =
         (response.headers.get("content-type") ?? "application/octet-stream").split(";")[0] ?? ""
-      const bytes = new Uint8Array(await response.arrayBuffer())
+      const bytes = await readBoundedResponseBytes(response, MAX_TELEGRAM_DOWNLOAD_BYTES)
       return { bytes, mimeType }
     },
   }

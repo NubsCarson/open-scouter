@@ -10,7 +10,9 @@ import {
   type SwapIntentDto,
   type WalletAddress,
 } from "@open-scouter/core";
-import { sha256Hex, type LocalChain } from "@open-scouter/solana";
+import { bytesEqual, sha256Hex, type LocalChain } from "@open-scouter/solana";
+
+export { bytesEqual };
 
 export interface ChainJournalAdapter {
   readonly lookupTables: ReadonlyMap<string, readonly string[]>;
@@ -66,14 +68,6 @@ export function timingSafeStringEqual(a: string, b: string): boolean {
 
 export function encodeBase64(bytes: Uint8Array): string {
   return Buffer.from(bytes).toString("base64");
-}
-
-export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
 }
 
 export function chatScopeKey(

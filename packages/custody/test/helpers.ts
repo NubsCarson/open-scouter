@@ -10,7 +10,12 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
-import type { EncryptedKeyPayload, StewardWalletRecord, WalletAddress } from "@open-scouter/core"
+import {
+  JUPITER_PROGRAM,
+  type EncryptedKeyPayload,
+  type StewardWalletRecord,
+  type WalletAddress,
+} from "@open-scouter/core"
 import { encodeBase58, pubkeyBase58ToHex } from "../src/index.vibe"
 
 const ED25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex")
@@ -29,6 +34,7 @@ export function makeSyntheticWalletAddress(): WalletAddress {
 
 export function buildV0SolanaMessage(params: {
   readonly payer: WalletAddress
+  readonly programId?: string
   readonly blockhashByte?: number
   readonly instructionData?: Uint8Array
   readonly numRequiredSignatures?: number
@@ -36,7 +42,7 @@ export function buildV0SolanaMessage(params: {
   readonly prefixByte?: number
 }): Uint8Array {
   const payerBytes = Buffer.from(pubkeyBase58ToHex(params.payer), "hex")
-  const programKey = Buffer.alloc(32, 0x11)
+  const programKey = Buffer.from(pubkeyBase58ToHex(params.programId ?? JUPITER_PROGRAM), "hex")
   const blockhash = Buffer.alloc(32, params.blockhashByte ?? 0xab)
   const data = params.instructionData ?? new Uint8Array([0xde, 0xad, 0xbe, 0xef])
   return Uint8Array.from(
@@ -184,6 +190,11 @@ export function overwriteWalletRecordInSqlite(
   }
 }
 
+function parsedCustodyEvent<E>(event: E | undefined): E {
+  if (event === undefined) throw new Error("expected valid custody spec event")
+  return event
+}
+
 export async function runCustodyConformanceCheck() {
   const found: Found<Parameters<typeof custodyOracle.step>[1]> = {
     spec: "custody",
@@ -200,8 +211,26 @@ export async function runCustodyConformanceCheck() {
       "resetDailySpend",
     ],
     events: [
-      { type: "provisionVault", seed: "seed-a", password: "secret-passphrase-24-chars", by: "BrowserOwner" },
-      { type: "provisionVault", seed: "seed-b", password: "secret-passphrase-24-chars", by: "ChatAgent" },
+      {
+        ...parsedCustodyEvent(
+          custodyOracle.parseEvent({
+            type: "provisionVault",
+            seed: "seed-a",
+            password: "secret-passphrase-24-chars",
+          }),
+        ),
+        by: "BrowserOwner",
+      },
+      {
+        ...parsedCustodyEvent(
+          custodyOracle.parseEvent({
+            type: "provisionVault",
+            seed: "seed-b",
+            password: "secret-passphrase-24-chars",
+          }),
+        ),
+        by: "ChatAgent",
+      },
       {
         type: "updatePolicy",
         perOrderCap: 50,
@@ -263,7 +292,16 @@ export async function runCustodyConformanceCheck() {
         story: "Story: Restrict provisioning, policy writes, freeze, and signing to the authenticated owner",
         rule: "sometimesStewardSigned",
         events: [
-          { type: "provisionVault", seed: "seed-a", password: "secret-passphrase-24-chars", by: "BrowserOwner" },
+          {
+            ...parsedCustodyEvent(
+              custodyOracle.parseEvent({
+                type: "provisionVault",
+                seed: "seed-a",
+                password: "secret-passphrase-24-chars",
+              }),
+            ),
+            by: "BrowserOwner",
+          },
           {
             type: "authorizeStewardSign",
             planDigest: "digest-1",

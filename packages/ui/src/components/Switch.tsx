@@ -10,12 +10,12 @@ export function Switch({ className, ...props }: SwitchProps) {
     <SwitchPrimitive.Root
       className={cn(
         focusRing,
-        "peer inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-transparent bg-input transition-colors data-[state=checked]:bg-primary disabled:cursor-not-allowed disabled:opacity-50",
+        "peer relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-transparent bg-input transition-colors motion-reduce:transition-none before:absolute before:-inset-3 before:content-[''] data-[state=checked]:bg-primary disabled:cursor-not-allowed disabled:opacity-50",
         className,
       )}
       {...props}
     >
-      <SwitchPrimitive.Thumb className="pointer-events-none block size-4 translate-x-0.5 rounded-full bg-background shadow-sm transition-transform data-[state=checked]:translate-x-4" />
+      <SwitchPrimitive.Thumb className="pointer-events-none block size-4 translate-x-0.5 rounded-full bg-background shadow-sm transition-transform motion-reduce:transition-none data-[state=checked]:translate-x-4" />
     </SwitchPrimitive.Root>
   );
 }

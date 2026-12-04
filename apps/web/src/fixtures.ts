@@ -53,7 +53,7 @@ export function createLocalAccountInfo(): AccountInfoDto {
     userId: "user-local-owner-1",
     organizationId: "org-open-scouter-local",
     telegramId: "748291045",
-    username: "nubs",
+    username: "local-owner",
     name: "Local Owner",
     mode: "free-local",
     fundingEnabled: false,

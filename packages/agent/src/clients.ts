@@ -1,6 +1,7 @@
 // spec/agent/index.md, "Story: Isolate agent secrets, enforce sender authorization, and require receipts for memory writes"
 import type {
   BridgeEventResponseDto,
+  ChatChannel,
   MarketTokenSnapshot,
   NlSwapPlanRequest,
   NlSwapPlanResponse,
@@ -19,6 +20,8 @@ export const DEFAULT_VISION_ENDPOINT = "http://127.0.0.1:18783/v1/chat/completio
 export const DEFAULT_CEREBRAS_BASE_URL = "https://api.cerebras.ai/v1"
 export const DEFAULT_CEREBRAS_MODEL = "gpt-oss-120b"
 export const MAX_PHOTO_BYTES = 4 * 1024 * 1024
+const MAX_SSE_BUFFER_CHARS = 262_144
+const MAX_SSE_ACCUMULATED_CHARS = 262_144
 
 const ALLOWED_IMAGE_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp"])
 
@@ -103,16 +106,21 @@ export interface PolicySummaryPayload {
   readonly caps: StewardPolicyCaps
 }
 
-export interface PortfolioQueryOptions {
+export interface BridgeQueryOptions {
+  readonly channel?: ChatChannel
+  readonly conversation?: string
+  readonly signal?: AbortSignal
+}
+
+export interface PortfolioQueryOptions extends BridgeQueryOptions {
   readonly wallet?: WalletAddress
   readonly mode?: "offline-fixture" | "live-rpc"
-  readonly signal?: AbortSignal
 }
 
 export interface LoopbackBridgeClient {
   readonly origin: string
   sendBridgeEvent(input: {
-    readonly channel: "telegram" | "imessage"
+    readonly channel: ChatChannel
     readonly conversation: string
     readonly eventId: string
     readonly text: string
@@ -124,8 +132,10 @@ export interface LoopbackBridgeClient {
   getTokenSnapshot(query: string, signal?: AbortSignal): Promise<MarketTokenSnapshot>
   getProtocolTvl(slug: string, signal?: AbortSignal): Promise<ProtocolTvlSnapshot>
   getPortfolioSnapshot(options?: PortfolioQueryOptions): Promise<PortfolioSnapshot>
-  readPolicySummary(signal?: AbortSignal): Promise<PolicySummaryPayload>
-  listPendingApprovals(signal?: AbortSignal): Promise<readonly PendingApprovalSummary[]>
+  readPolicySummary(options?: AbortSignal | BridgeQueryOptions): Promise<PolicySummaryPayload>
+  listPendingApprovals(
+    options?: AbortSignal | BridgeQueryOptions,
+  ): Promise<readonly PendingApprovalSummary[]>
 }
 
 export interface FormattedNlSwapOutcome {
@@ -397,10 +407,135 @@ export function createLoopbackVisionClient(
   }
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function assertSafeChatBaseUrl(rawUrl: string): string {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    throw new Error("Invalid chat model baseUrl")
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error("Chat model baseUrl must not contain embedded credentials")
+  }
+  const isLoopback = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost"
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) {
+    throw new Error(
+      "Chat model baseUrl must use https:// (or loopback http://127.0.0.1 / http://localhost)",
+    )
+  }
+  return rawUrl.replace(/\/+$/, "")
+}
+
+function normalizeBridgeQueryOptions(
+  options?: AbortSignal | BridgeQueryOptions,
+): BridgeQueryOptions {
+  if (!options) return {}
+  if (options instanceof AbortSignal) return { signal: options }
+  return options
+}
+
+function assertBridgeEventResponse(raw: unknown): BridgeEventResponseDto {
+  if (!isRecord(raw)) {
+    throw new Error("Invalid bridge response payload")
+  }
+  const text = raw["text"]
+  if (text !== null && typeof text !== "string") {
+    throw new Error("Invalid bridge response text field")
+  }
+  return raw as unknown as BridgeEventResponseDto
+}
+
+function assertNlSwapPlanResponse(raw: unknown): NlSwapPlanResponse {
+  if (!isRecord(raw) || !isRecord(raw["parse"])) {
+    throw new Error("Invalid NL swap plan response payload")
+  }
+  const status = raw["parse"]["status"]
+  const mode = raw["mode"]
+  if (
+    (status !== "ready" && status !== "clarify" && status !== "rejected") ||
+    (mode !== "offline-fixture" && mode !== "live-quote")
+  ) {
+    throw new Error("Invalid NL swap plan response status or mode")
+  }
+  return raw as unknown as NlSwapPlanResponse
+}
+
+function assertMarketTokenSnapshot(raw: unknown): MarketTokenSnapshot {
+  if (
+    !isRecord(raw) ||
+    typeof raw["mint"] !== "string" ||
+    typeof raw["symbol"] !== "string" ||
+    typeof raw["name"] !== "string" ||
+    typeof raw["priceUsd"] !== "number" ||
+    typeof raw["source"] !== "string" ||
+    typeof raw["fetchedAt"] !== "string"
+  ) {
+    throw new Error("Invalid market token snapshot payload")
+  }
+  return raw as unknown as MarketTokenSnapshot
+}
+
+function assertProtocolTvlSnapshot(raw: unknown): ProtocolTvlSnapshot {
+  if (
+    !isRecord(raw) ||
+    typeof raw["slug"] !== "string" ||
+    typeof raw["name"] !== "string" ||
+    typeof raw["tvlUsd"] !== "number" ||
+    !Array.isArray(raw["chains"]) ||
+    typeof raw["source"] !== "string" ||
+    typeof raw["fetchedAt"] !== "string"
+  ) {
+    throw new Error("Invalid protocol TVL snapshot payload")
+  }
+  return raw as unknown as ProtocolTvlSnapshot
+}
+
+function assertPortfolioSnapshot(raw: unknown): PortfolioSnapshot {
+  if (
+    !isRecord(raw) ||
+    typeof raw["wallet"] !== "string" ||
+    (raw["mode"] !== "offline-fixture" && raw["mode"] !== "live-rpc") ||
+    typeof raw["solBalanceLamports"] !== "string" ||
+    !Array.isArray(raw["tokens"]) ||
+    typeof raw["fetchedAt"] !== "string"
+  ) {
+    throw new Error("Invalid portfolio snapshot payload")
+  }
+  return raw as unknown as PortfolioSnapshot
+}
+
+function assertPolicySummaryPayload(raw: unknown): PolicySummaryPayload {
+  if (!isRecord(raw) || !isRecord(raw["caps"])) {
+    throw new Error("Invalid policy summary response payload")
+  }
+  const caps = raw["caps"]
+  if (
+    typeof caps["perOrderCapLamports"] !== "string" ||
+    typeof caps["dailyCapLamports"] !== "string" ||
+    typeof caps["maxSlippageBps"] !== "number" ||
+    !Array.isArray(caps["allowedPrograms"])
+  ) {
+    throw new Error("Invalid Steward policy caps payload")
+  }
+  const versionRaw = raw["policy_version"] ?? raw["policyVersion"]
+  const policyVersion =
+    typeof versionRaw === "string" && versionRaw.trim().length > 0
+      ? versionRaw
+      : "ob02-route-v2-steward-1"
+  return {
+    policyVersion,
+    caps: caps as unknown as StewardPolicyCaps,
+  }
+}
+
 export function createCerebrasChatClient(
   options?: CerebrasChatClientOptions,
 ): CerebrasChatClient {
-  const baseUrl = (options?.baseUrl ?? DEFAULT_CEREBRAS_BASE_URL).replace(/\/+$/, "")
+  const baseUrl = assertSafeChatBaseUrl(options?.baseUrl ?? DEFAULT_CEREBRAS_BASE_URL)
   const model = options?.model ?? DEFAULT_CEREBRAS_MODEL
   const timeoutMs = options?.timeoutMs ?? 30_000
   const fetchImpl = options?.fetchImpl ?? fetch
@@ -494,6 +629,9 @@ export function createCerebrasChatClient(
           const { done, value } = await reader.read()
           if (done) break
           buffer += value
+          if (buffer.length > MAX_SSE_BUFFER_CHARS) {
+            throw new Error("Chat stream buffer exceeded 256 KiB limit")
+          }
           let newlineIndex: number
           while ((newlineIndex = buffer.indexOf("\n")) >= 0) {
             const line = buffer.slice(0, newlineIndex).trim()
@@ -515,6 +653,9 @@ export function createCerebrasChatClient(
             const delta = choice["delta"] as Record<string, unknown> | undefined
             const content = delta?.["content"]
             if (typeof content === "string" && content.length > 0) {
+              if (accumulated.length + content.length > MAX_SSE_ACCUMULATED_CHARS) {
+                throw new Error("Chat stream output exceeded 256 KiB limit")
+              }
               accumulated += content
               await onDelta(content, accumulated)
             }
@@ -571,7 +712,7 @@ export function createLoopbackBridgeClient(
           redactSecrets(`Loopback bridge request refused with HTTP ${String(response.status)}`, secrets),
         )
       }
-      return (await response.json()) as BridgeEventResponseDto
+      return assertBridgeEventResponse(await response.json())
     },
 
     async createNlSwapPlan(input): Promise<NlSwapPlanResponse> {
@@ -583,6 +724,9 @@ export function createLoopbackBridgeClient(
         body: JSON.stringify({
           text: input.text,
           ...(input.mode ? { mode: input.mode } : {}),
+          ...(input.channel ? { channel: input.channel } : {}),
+          ...(input.conversation ? { conversation: input.conversation } : {}),
+          ...(input.idempotency_key ? { idempotency_key: input.idempotency_key } : {}),
         }),
       })
       if (!response.ok) {
@@ -590,7 +734,7 @@ export function createLoopbackBridgeClient(
           redactSecrets(`Loopback NL swap plan refused with HTTP ${String(response.status)}`, secrets),
         )
       }
-      return (await response.json()) as NlSwapPlanResponse
+      return assertNlSwapPlanResponse(await response.json())
     },
 
     async getTokenSnapshot(query: string, signal?: AbortSignal): Promise<MarketTokenSnapshot> {
@@ -612,7 +756,7 @@ export function createLoopbackBridgeClient(
           redactSecrets(`Token market lookup failed with HTTP ${String(response.status)}`, secrets),
         )
       }
-      return (await response.json()) as MarketTokenSnapshot
+      return assertMarketTokenSnapshot(await response.json())
     },
 
     async getProtocolTvl(slug: string, signal?: AbortSignal): Promise<ProtocolTvlSnapshot> {
@@ -634,11 +778,13 @@ export function createLoopbackBridgeClient(
           redactSecrets(`Protocol TVL lookup failed with HTTP ${String(response.status)}`, secrets),
         )
       }
-      return (await response.json()) as ProtocolTvlSnapshot
+      return assertProtocolTvlSnapshot(await response.json())
     },
 
     async getPortfolioSnapshot(queryOptions?: PortfolioQueryOptions): Promise<PortfolioSnapshot> {
       const params = new URLSearchParams()
+      if (queryOptions?.channel) params.set("channel", queryOptions.channel)
+      if (queryOptions?.conversation) params.set("conversation", queryOptions.conversation)
       if (queryOptions?.wallet) params.set("wallet", queryOptions.wallet)
       if (queryOptions?.mode) params.set("mode", queryOptions.mode)
       const qs = params.toString()
@@ -654,14 +800,22 @@ export function createLoopbackBridgeClient(
           redactSecrets(`Portfolio lookup failed with HTTP ${String(response.status)}`, secrets),
         )
       }
-      return (await response.json()) as PortfolioSnapshot
+      return assertPortfolioSnapshot(await response.json())
     },
 
-    async readPolicySummary(signal?: AbortSignal): Promise<PolicySummaryPayload> {
-      const response = await fetchImpl(`${origin}/v1/policy`, {
+    async readPolicySummary(
+      queryOptions?: AbortSignal | BridgeQueryOptions,
+    ): Promise<PolicySummaryPayload> {
+      const opts = normalizeBridgeQueryOptions(queryOptions)
+      const params = new URLSearchParams()
+      if (opts.channel) params.set("channel", opts.channel)
+      if (opts.conversation) params.set("conversation", opts.conversation)
+      const qs = params.toString()
+      const url = qs ? `${origin}/v1/policy?${qs}` : `${origin}/v1/policy`
+      const response = await fetchImpl(url, {
         method: "GET",
         redirect: "error",
-        signal: combineSignals(timeoutMs, signal),
+        signal: combineSignals(timeoutMs, opts.signal),
         headers: authHeaders(),
       })
       if (!response.ok) {
@@ -669,22 +823,20 @@ export function createLoopbackBridgeClient(
           redactSecrets(`Loopback policy lookup failed with HTTP ${String(response.status)}`, secrets),
         )
       }
-      const raw = (await response.json()) as {
-        readonly policy_version?: string
-        readonly policyVersion?: string
-        readonly caps: StewardPolicyCaps
-      }
-      return {
-        policyVersion: raw.policy_version ?? raw.policyVersion ?? "ob02-route-v2-steward-1",
-        caps: raw.caps,
-      }
+      return assertPolicySummaryPayload(await response.json())
     },
 
-    async listPendingApprovals(signal?: AbortSignal): Promise<readonly PendingApprovalSummary[]> {
-      const response = await fetchImpl(`${origin}/v1/actions?state=pending_approval`, {
+    async listPendingApprovals(
+      queryOptions?: AbortSignal | BridgeQueryOptions,
+    ): Promise<readonly PendingApprovalSummary[]> {
+      const opts = normalizeBridgeQueryOptions(queryOptions)
+      const params = new URLSearchParams({ state: "pending_approval" })
+      if (opts.channel) params.set("channel", opts.channel)
+      if (opts.conversation) params.set("conversation", opts.conversation)
+      const response = await fetchImpl(`${origin}/v1/actions?${params.toString()}`, {
         method: "GET",
         redirect: "error",
-        signal: combineSignals(timeoutMs, signal),
+        signal: combineSignals(timeoutMs, opts.signal),
         headers: authHeaders(),
       })
       if (!response.ok) {
@@ -692,42 +844,54 @@ export function createLoopbackBridgeClient(
           redactSecrets(`Pending approvals lookup failed with HTTP ${String(response.status)}`, secrets),
         )
       }
-      const raw = (await response.json()) as {
-        readonly pending?: unknown
-        readonly actions?: unknown
+      const raw: unknown = await response.json()
+      if (!isRecord(raw)) {
+        throw new Error("Invalid pending approvals response payload")
       }
-      if (Array.isArray(raw.pending)) {
+      if (Array.isArray(raw["pending"])) {
         const items: PendingApprovalSummary[] = []
-        for (const item of raw.pending) {
-          if (typeof item !== "object" || item === null) continue
-          const rec = item as Record<string, unknown>
-          if (
-            typeof rec["planId"] === "string" &&
-            typeof rec["status"] === "string" &&
-            typeof rec["reviewUrl"] === "string"
-          ) {
-            items.push({
-              planId: rec["planId"],
-              status: rec["status"],
-              reviewUrl: rec["reviewUrl"],
-              ...(typeof rec["summary"] === "string" ? { summary: rec["summary"] } : {}),
-            })
-          }
+        for (const item of raw["pending"]) {
+          if (!isRecord(item)) continue
+          const planId =
+            typeof item["planId"] === "string"
+              ? item["planId"]
+              : typeof item["plan_id"] === "string"
+                ? item["plan_id"]
+                : null
+          if (!planId) continue
+          const status = typeof item["status"] === "string" ? item["status"] : "pending_approval"
+          const reviewUrl =
+            typeof item["reviewUrl"] === "string"
+              ? item["reviewUrl"]
+              : buildSafeReviewUrl(origin, planId)
+          const summary =
+            typeof item["summary"] === "string"
+              ? item["summary"]
+              : typeof item["input_asset"] === "string" &&
+                  typeof item["output_asset"] === "string" &&
+                  typeof item["venue"] === "string"
+                ? `${item["input_asset"]} -> ${item["output_asset"]} (${item["venue"]})`
+                : undefined
+          items.push({
+            planId,
+            status,
+            reviewUrl,
+            ...(summary ? { summary } : {}),
+          })
         }
         return items
       }
-      if (Array.isArray(raw.actions)) {
+      if (Array.isArray(raw["actions"])) {
         const items: PendingApprovalSummary[] = []
-        for (const item of raw.actions) {
-          if (typeof item !== "object" || item === null) continue
-          const rec = item as Record<string, unknown>
-          const planId = rec["plan_id"]
-          const state = rec["state"]
+        for (const item of raw["actions"]) {
+          if (!isRecord(item)) continue
+          const planId = item["plan_id"]
+          const state = item["state"]
           if (typeof planId === "string" && state !== "finalized" && state !== "failed") {
             items.push({
               planId,
               status: typeof state === "string" ? state : "pending_approval",
-              reviewUrl: `${origin}/?plan=${encodeURIComponent(planId)}`,
+              reviewUrl: buildSafeReviewUrl(origin, planId),
             })
           }
         }

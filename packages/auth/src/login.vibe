@@ -2,6 +2,7 @@ import {
   AuthError,
   AuthPort,
   DEFAULT_BROWSER_IDENTITY_NAMESPACE,
+  parseWalletAddress,
   type AccountInfoDto,
   type AuthHandle,
   type ChallengeResponseDto,
@@ -13,7 +14,13 @@ import {
   type WalletAddress,
 } from "@open-scouter/core"
 import * as LoginSpec from "../gen/auth__login.effect.vibe"
-import { isValidSolanaPubkey } from "./base58.ts"
+import {
+  applyRealLoginConformanceEvent,
+  closeRealLoginShellSlot,
+  createRealLoginShellSlot,
+  observeRealLoginShellSlot,
+  type RealLoginShellSlot,
+} from "./conformance-shell.ts"
 import {
   createLocalHmacSessionSigner,
   formatWalletChallengeMessage,
@@ -21,6 +28,7 @@ import {
   generateConfirmationCode,
   generateOpaqueSecret,
   generateWalletSessionToken,
+  isValidSolanaPubkey,
   sha256Hex,
   validateBrowserIdentityNamespace,
   verifySolanaEd25519Signature,
@@ -29,6 +37,7 @@ import {
 import { isLoopbackOrigin } from "./http-guard.ts"
 import type { AccountPortalOperations } from "./http-portal.ts"
 import { createPairingService } from "./pairing.vibe"
+import { BoundedSlidingWindowLimiter, type AuthRateLimitConfig } from "./rate-limit.ts"
 import type { AuthStore, LocalOrganizationRecord, LocalUserRecord } from "./store.ts"
 
 const POSITIVE_INT_RE = /^[1-9][0-9]*$/
@@ -37,6 +46,9 @@ const CHALLENGE_TTL_SECONDS = 90
 const WALLET_SESSION_TTL_SECONDS = LoginSpec.sessionTtlSeconds
 const LOGIN_LINK_TTL_MS = LoginSpec.loginLinkTtlSeconds * 1000
 const BROWSER_SESSION_TTL_MS = LoginSpec.sessionTtlSeconds * 1000
+const DEFAULT_CHALLENGE_LIMIT: AuthRateLimitConfig = { maxRequests: 60, windowMs: 60_000 }
+const DEFAULT_BEGIN_LIMIT: AuthRateLimitConfig = { maxRequests: 60, windowMs: 60_000 }
+const DEFAULT_EXCHANGE_LIMIT: AuthRateLimitConfig = { maxRequests: 120, windowMs: 60_000 }
 
 function isOpaqueSecret(value: string): boolean {
   return OPAQUE_SECRET_RE.test(value)
@@ -70,6 +82,8 @@ export interface AuthServiceConfig {
   readonly browserIdentityNamespace?: string
   readonly accountResolver?: AccountResolver
   readonly sendApproval?: SendLoginApprovalFn
+  readonly generateCode?: () => string
+  readonly rateLimit?: AuthRateLimitConfig
   readonly now?: () => number
 }
 
@@ -114,6 +128,7 @@ effect function resolveActiveAccount(
 
 effect function issueWalletChallenge(
   store: AuthStore,
+  limiter: BoundedSlidingWindowLimiter,
   namespace: string,
   nowMs: () => number,
   wallet: WalletAddress,
@@ -133,7 +148,15 @@ effect function issueWalletChallenge(
   if (!validOrigin) {
     throw new AuthError({ code: "forbidden", message: "Expected the loopback origin" })
   }
-  const nowSeconds = Math.floor(nowMs() / 1000)
+  const currentNowMs = nowMs()
+  const allowed = try Effect.try({
+    try: () => limiter.allow(`challenge:${origin}`, currentNowMs),
+    catch: (error) => asAuthError("unavailable", error, "Failed evaluating rate limit"),
+  })
+  if (!allowed) {
+    throw new AuthError({ code: "unavailable", message: "Too many challenge requests" })
+  }
+  const nowSeconds = Math.floor(currentNowMs / 1000)
   const expiresAtSeconds = nowSeconds + CHALLENGE_TTL_SECONDS
   const nonce = try Effect.try({
     try: () => generateChallengeNonce(),
@@ -176,8 +199,12 @@ effect function createWalletSession(
   if (challenge === null) {
     throw new AuthError({ code: "unauthenticated", message: "Challenge expired or already used" })
   }
+  const wallet = parseWalletAddress(challenge.wallet)
+  if (wallet === undefined) {
+    throw new AuthError({ code: "unauthenticated", message: "Stored challenge wallet is invalid" })
+  }
   const verified = try Effect.try({
-    try: () => verifySolanaEd25519Signature(challenge.wallet, challenge.message, signatureBase64),
+    try: () => verifySolanaEd25519Signature(wallet, challenge.message, signatureBase64),
     catch: () => new AuthError({ code: "unauthenticated", message: "Invalid wallet signature" }),
   })
   if (!verified) {
@@ -199,7 +226,7 @@ effect function createWalletSession(
       store.consumeChallengeAndInsertSession({
         nonce,
         sessionDigest: tokenDigest,
-        wallet: challenge.wallet as WalletAddress,
+        wallet,
         expiresAtSeconds: nowSeconds + WALLET_SESSION_TTL_SECONDS,
         origin,
         nowSeconds,
@@ -209,7 +236,7 @@ effect function createWalletSession(
   if (!committed) {
     throw new AuthError({ code: "unauthenticated", message: "Challenge expired or already used" })
   }
-  return { wallet: challenge.wallet as WalletAddress, session_token: token }
+  return { wallet, session_token: token }
 }
 
 effect function issueLoginLinkFlow(
@@ -262,7 +289,8 @@ effect function issueLoginLinkFlow(
     try: () => sha256Hex(linkToken),
     catch: (error) => asAuthError("unavailable", error, "Failed hashing login link token"),
   })
-  try Effect.try({
+  const currentNowMs = nowMs()
+  const inserted = try Effect.try({
     try: () =>
       config.store.issueLoginLinkRow({
         digest: linkDigest,
@@ -270,20 +298,31 @@ effect function issueLoginLinkFlow(
         organizationId: active.organization.id,
         telegramId,
         eventId,
-        expiresMs: nowMs() + LOGIN_LINK_TTL_MS,
+        expiresMs: currentNowMs + LOGIN_LINK_TTL_MS,
+        nowMs: currentNowMs,
         origin: config.origin,
       }),
     catch: (error) => asAuthError("unavailable", error, "Failed storing login link"),
   })
+  if (!inserted) return null
   return `${config.origin}/account#${linkToken}`
 }
 
 effect function beginBrowserLoginFlow(
   config: AuthServiceConfig,
+  limiter: BoundedSlidingWindowLimiter,
   nowMs: () => number,
   linkToken: string,
   browserSecret: string,
 ): LoginBeginResponseDto!AuthError {
+  const currentNowMs = nowMs()
+  const allowed = try Effect.try({
+    try: () => limiter.allow(`begin:${config.origin}`, currentNowMs),
+    catch: (error) => asAuthError("unavailable", error, "Failed evaluating rate limit"),
+  })
+  if (!allowed) {
+    throw new AuthError({ code: "unavailable", message: "Too many login attempts" })
+  }
   if (!isOpaqueSecret(browserSecret)) {
     throw new AuthError({ code: "invalid_request", message: "Invalid browser request" })
   }
@@ -299,7 +338,7 @@ effect function beginBrowserLoginFlow(
     catch: (error) => asAuthError("unavailable", error, "Failed hashing browser secret"),
   })
   const link = try Effect.try({
-    try: () => config.store.getUnexpiredLoginLinkByDigest(linkDigest, nowMs()),
+    try: () => config.store.getUnexpiredLoginLinkByDigest(linkDigest, currentNowMs),
     catch: (error) => asAuthError("unavailable", error, "Failed reading login link"),
   })
   if (link === null || link.origin !== config.origin || link.state !== "issued") {
@@ -326,8 +365,9 @@ effect function beginBrowserLoginFlow(
     try: () => sha256Hex(approvalToken),
     catch: (error) => asAuthError("unavailable", error, "Failed hashing approval token"),
   })
+  const codeFn = config.generateCode ?? generateConfirmationCode
   const code = try Effect.try({
-    try: () => generateConfirmationCode(),
+    try: () => codeFn(),
     catch: (error) => asAuthError("unavailable", error, "Failed generating confirmation code"),
   })
   const moved = try Effect.try({
@@ -369,10 +409,19 @@ effect function beginBrowserLoginFlow(
 
 effect function exchangeBrowserLoginFlow(
   config: AuthServiceConfig,
+  limiter: BoundedSlidingWindowLimiter,
   sessionSigner: SessionSigner,
   nowMs: () => number,
   browserSecret: string,
 ): LoginExchangeResponseDto!AuthError {
+  const currentNowMs = nowMs()
+  const allowed = try Effect.try({
+    try: () => limiter.allow(`exchange:${config.origin}`, currentNowMs),
+    catch: (error) => asAuthError("unavailable", error, "Failed evaluating rate limit"),
+  })
+  if (!allowed) {
+    throw new AuthError({ code: "unavailable", message: "Too many login exchange attempts" })
+  }
   if (!isOpaqueSecret(browserSecret)) {
     throw new AuthError({ code: "invalid_request", message: "Invalid browser request" })
   }
@@ -384,7 +433,7 @@ effect function exchangeBrowserLoginFlow(
     try: () => config.store.getLatestLoginLinkByBrowserDigest(browserDigest),
     catch: (error) => asAuthError("unavailable", error, "Failed reading login link"),
   })
-  if (link === null || link.origin !== config.origin || link.expires <= nowMs()) {
+  if (link === null || link.origin !== config.origin || link.expires <= currentNowMs) {
     throw new AuthError({
       code: "expired",
       message: "Sign-in expired. Send /login again in Telegram.",
@@ -474,11 +523,27 @@ export effect function createAuthHandle(config: AuthServiceConfig): AuthHandle!A
       try: () => createLocalHmacSessionSigner(signingKey, nowMs, BROWSER_SESSION_TTL_MS),
       catch: (error) => asAuthError("invalid_request", error, "Invalid local session signing key"),
     }))
-  const pairing = createPairingService({ store: config.store, now: nowMs })
+  const pairing = createPairingService({
+    store: config.store,
+    now: nowMs,
+    failedLinkRateLimit: config.rateLimit,
+  })
+  const challengeLimiter = try Effect.try({
+    try: () => new BoundedSlidingWindowLimiter(config.rateLimit ?? DEFAULT_CHALLENGE_LIMIT),
+    catch: (error) => asAuthError("invalid_request", error, "Invalid challenge rate limit"),
+  })
+  const beginLimiter = try Effect.try({
+    try: () => new BoundedSlidingWindowLimiter(config.rateLimit ?? DEFAULT_BEGIN_LIMIT),
+    catch: (error) => asAuthError("invalid_request", error, "Invalid login rate limit"),
+  })
+  const exchangeLimiter = try Effect.try({
+    try: () => new BoundedSlidingWindowLimiter(config.rateLimit ?? DEFAULT_EXCHANGE_LIMIT),
+    catch: (error) => asAuthError("invalid_request", error, "Invalid exchange rate limit"),
+  })
 
   return {
     issueChallenge: (wallet, origin) =>
-      issueWalletChallenge(config.store, namespace, nowMs, wallet, origin),
+      issueWalletChallenge(config.store, challengeLimiter, namespace, nowMs, wallet, origin),
     createSession: (nonce, signatureBase64, origin) =>
       createWalletSession(config.store, nowMs, nonce, signatureBase64, origin),
     effect authenticateBearer(authorizationHeader, origin) {
@@ -510,7 +575,7 @@ export effect function createAuthHandle(config: AuthServiceConfig): AuthHandle!A
     issueTelegramLoginLink: (telegramId, eventId, displayName, username) =>
       issueLoginLinkFlow(config, nowMs, telegramId, eventId, displayName, username),
     beginBrowserLogin: (linkToken, browserSecret) =>
-      beginBrowserLoginFlow(config, nowMs, linkToken, browserSecret),
+      beginBrowserLoginFlow(config, beginLimiter, nowMs, linkToken, browserSecret),
     effect confirmTelegramLogin(telegramId, approvalToken, allow) {
       if (!isOpaqueSecret(approvalToken)) return false
       const approvalDigest = try Effect.try({
@@ -536,7 +601,7 @@ export effect function createAuthHandle(config: AuthServiceConfig): AuthHandle!A
       })
     },
     exchangeBrowserLogin: (browserSecret) =>
-      exchangeBrowserLoginFlow(config, sessionSigner, nowMs, browserSecret),
+      exchangeBrowserLoginFlow(config, exchangeLimiter, sessionSigner, nowMs, browserSecret),
     effect authenticateAccountSession(authorizationHeader) {
       if (!authorizationHeader.startsWith("Bearer ")) {
         throw new AuthError({ code: "unauthenticated", message: "Sign in with a new /login link from Telegram." })
@@ -636,7 +701,9 @@ export function createAccountPortalOperations(
                 : err.code === "forbidden"
                   ? (403 as const)
                   : err.code === "unavailable"
-                    ? (503 as const)
+                    ? err.message.includes("Too many")
+                      ? (429 as const)
+                      : (503 as const)
                     : (409 as const)
             return { ok: false as const, status, error: err.message }
           }
@@ -658,7 +725,9 @@ export function createAccountPortalOperations(
                   ? (403 as const)
                   : err.code === "expired"
                     ? (410 as const)
-                    : (409 as const)
+                    : err.code === "unavailable" && err.message.includes("Too many")
+                      ? (429 as const)
+                      : (409 as const)
             return { ok: false as const, status, error: err.message }
           }
         },
@@ -685,36 +754,43 @@ export interface LoginConformanceController {
 }
 
 export effect function createLoginConformanceController(): LoginConformanceController!! {
-  const states = new Map<string, LoginSpec.LoginState>()
+  const slots = new Map<string, RealLoginShellSlot>()
 
-  function getState(key: string): LoginSpec.LoginState {
-    return states.get(key) ?? LoginSpec.initial
+  effect function getSlot(key: string): RealLoginShellSlot!! {
+    let slot = slots.get(key)
+    if (slot === undefined) {
+      slot = try Effect.orDie(Effect.try(() => createRealLoginShellSlot(key)))
+      slots.set(key, slot)
+    }
+    return slot
   }
 
   return {
     effect reset() {
-      states.clear()
+      for (const slot of slots.values()) {
+        try Effect.orDie(Effect.try(() => closeRealLoginShellSlot(slot)))
+      }
+      slots.clear()
     },
     effect dispatch(key: string, event: LoginSpec.Event, by: CoreSpec.Actor) {
-      const current = getState(key)
-      return effect {
-        const next = try LoginSpec.apply(current, event, by)
-        states.set(key, next)
-        return "accepted" as const
-      } catch () => "refused" as const
+      const slot = try getSlot(key)
+      return try Effect.orDie(
+        Effect.tryPromise(() => applyRealLoginConformanceEvent(slot, event, by)),
+      )
     },
     effect receive(key: string, raw: unknown, by: unknown) {
-      const current = getState(key)
+      const slot = try getSlot(key)
       return effect {
         const parsedEvent = try LoginSpec.decodeEvent(raw)
         const parsedSender = try LoginSpec.decodeSender(by)
-        const next = try LoginSpec.apply(current, parsedEvent, parsedSender)
-        states.set(key, next)
-        return "accepted" as const
+        return try Effect.orDie(
+          Effect.tryPromise(() => applyRealLoginConformanceEvent(slot, parsedEvent, parsedSender)),
+        )
       } catch () => "refused" as const
     },
     effect observe(key: string) {
-      return LoginSpec.publicLoginView(getState(key))
+      const slot = try getSlot(key)
+      return try Effect.orDie(Effect.try(() => observeRealLoginShellSlot(slot)))
     },
   }
 }

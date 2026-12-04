@@ -9,6 +9,10 @@ export interface MinimalHeaderProps {
   readonly connectionMode: ConnectionMode;
   readonly ownerWallet: WalletAddress | null;
   readonly stewardWallet: AgentWalletResponseDto | null;
+  readonly canAuthenticate: boolean;
+  readonly canProvision: boolean;
+  readonly canToggleGuardrails: boolean;
+  readonly canSignOut: boolean;
   readonly theme: "dark" | "light";
   readonly busy: boolean;
   readonly onConnect: () => void;
@@ -22,6 +26,10 @@ export function MinimalHeader({
   connectionMode,
   ownerWallet,
   stewardWallet,
+  canAuthenticate,
+  canProvision,
+  canToggleGuardrails,
+  canSignOut,
   theme,
   busy,
   onConnect,
@@ -57,8 +65,8 @@ export function MinimalHeader({
               type="button"
               variant="outline"
               size="sm"
-              className="font-mono text-xs text-foreground"
-              disabled={busy}
+              className="font-mono text-xs"
+              disabled={busy || !canToggleGuardrails}
               onClick={onOpenGuardrails}
             >
               Steward {shortAddress(stewardWallet.signer)}
@@ -68,8 +76,7 @@ export function MinimalHeader({
               type="button"
               variant="outline"
               size="sm"
-              className="text-foreground"
-              disabled={busy}
+              disabled={busy || !canProvision}
               onClick={onConnect}
             >
               Setup Steward
@@ -79,8 +86,7 @@ export function MinimalHeader({
               type="button"
               variant="outline"
               size="sm"
-              className="text-foreground"
-              disabled={busy}
+              disabled={busy || specState.approvalInFlight || !canAuthenticate}
               onClick={onConnect}
             >
               Connect
@@ -93,7 +99,7 @@ export function MinimalHeader({
               variant="ghost"
               size="sm"
               className="text-muted-foreground hover:text-foreground"
-              disabled={busy || specState.approvalInFlight}
+              disabled={busy || !canSignOut}
               onClick={onSignOutAccount}
             >
               Sign out
@@ -105,7 +111,6 @@ export function MinimalHeader({
             variant="ghost"
             size="sm"
             aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-            className="text-foreground"
             onClick={onToggleTheme}
           >
             {theme === "dark" ? "Light" : "Dark"}

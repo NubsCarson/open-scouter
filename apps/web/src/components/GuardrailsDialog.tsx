@@ -30,12 +30,12 @@ import { DEFAULT_ALLOWED_PROGRAMS, type PolicyUpdateInput } from "../workspace-c
 
 interface GuardrailsPolicyFormProps {
   readonly policy: CustodyPolicyResponseDto;
+  readonly canSave: boolean;
   readonly busy: boolean;
-  readonly approvalInFlight: boolean;
   readonly onSave: (input: PolicyUpdateInput) => void;
 }
 
-function GuardrailsPolicyForm({ policy, busy, approvalInFlight, onSave }: GuardrailsPolicyFormProps) {
+function GuardrailsPolicyForm({ policy, canSave, busy, onSave }: GuardrailsPolicyFormProps) {
   const [perOrderCap, setPerOrderCap] = useState(policy.caps.perOrderCapLamports);
   const [dailyCap, setDailyCap] = useState(policy.caps.dailyCapLamports);
   const [autoApproveThreshold, setAutoApproveThreshold] = useState(policy.caps.autoApproveThresholdLamports);
@@ -127,7 +127,7 @@ function GuardrailsPolicyForm({ policy, busy, approvalInFlight, onSave }: Guardr
                 size="sm"
                 variant={active ? "secondary" : "outline"}
                 aria-pressed={active}
-                className="h-7 px-2 font-mono text-xs text-foreground"
+                className="px-2.5 font-mono text-xs"
                 onClick={() => toggleProgram(programId)}
               >
                 {shortAddress(programId)}
@@ -139,12 +139,24 @@ function GuardrailsPolicyForm({ policy, busy, approvalInFlight, onSave }: Guardr
 
       <div className="flex items-center justify-between gap-2 pt-1">
         <span className="font-mono text-xs text-muted-foreground">Policy {policy.policy_version}</span>
-        <Button type="submit" size="sm" disabled={busy || approvalInFlight}>
+        <Button type="submit" size="sm" disabled={busy || !canSave}>
           Save guardrails
         </Button>
       </div>
     </form>
   );
+}
+
+function formatActionDeltas(action: SwapActionDto): string {
+  const receipt = action.receipt;
+  if (!receipt) return "Pending";
+  const observed = receipt.observed_wallet_deltas;
+  if (observed && Object.keys(observed).length > 0) {
+    return Object.entries(observed)
+      .map(([asset, delta]) => formatAssetAmount(delta, asset === "SOL" ? WRAPPED_SOL_MINT : asset === "USDC" ? USDC_MINT : asset))
+      .join(" / ");
+  }
+  return `${formatAssetAmount(receipt.wallet_sol_delta, WRAPPED_SOL_MINT)} / ${formatAssetAmount(receipt.wallet_usdc_delta, USDC_MINT)}`;
 }
 
 interface ReceiptsSectionProps {
@@ -163,14 +175,7 @@ function ReceiptsSection({ actions, busy, onRefresh }: ReceiptsSectionProps) {
             {actions.length}
           </Badge>
         </div>
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          className="text-foreground"
-          disabled={busy}
-          onClick={onRefresh}
-        >
+        <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={onRefresh}>
           Refresh
         </Button>
       </div>
@@ -185,7 +190,7 @@ function ReceiptsSection({ actions, busy, onRefresh }: ReceiptsSectionProps) {
             <TableHeader>
               <TableRow>
                 <TableHead>State</TableHead>
-                <TableHead>SOL / USDC Delta</TableHead>
+                <TableHead>Deltas</TableHead>
                 <TableHead>Fee</TableHead>
                 <TableHead>Signature</TableHead>
               </TableRow>
@@ -194,15 +199,9 @@ function ReceiptsSection({ actions, busy, onRefresh }: ReceiptsSectionProps) {
               {actions.slice(0, 8).map((action) => (
                 <TableRow key={action.action_id}>
                   <TableCell>
-                    <Badge variant={action.state === "finalized" ? "ok" : "outline"}>
-                      {action.state}
-                    </Badge>
+                    <Badge variant={action.state === "finalized" ? "ok" : "outline"}>{action.state}</Badge>
                   </TableCell>
-                  <TableCell className="font-mono text-xs tabular-nums">
-                    {action.receipt
-                      ? `${formatAssetAmount(action.receipt.wallet_sol_delta, WRAPPED_SOL_MINT)} / ${formatAssetAmount(action.receipt.wallet_usdc_delta, USDC_MINT)}`
-                      : "Pending"}
-                  </TableCell>
+                  <TableCell className="font-mono text-xs tabular-nums">{formatActionDeltas(action)}</TableCell>
                   <TableCell className="font-mono text-xs tabular-nums">
                     {action.receipt ? formatLamportsInteger(action.receipt.fee_lamports) : "-"}
                   </TableCell>
@@ -224,6 +223,7 @@ export interface GuardrailsDialogProps {
   readonly stewardWallet: AgentWalletResponseDto | null;
   readonly policy: CustodyPolicyResponseDto;
   readonly actions: readonly SwapActionDto[];
+  readonly canProvision: boolean;
   readonly busy: boolean;
   readonly onClose: () => void;
   readonly onProvisionSteward: () => void;
@@ -236,13 +236,23 @@ export function GuardrailsDialog({
   stewardWallet,
   policy,
   actions,
+  canProvision,
   busy,
   onClose,
   onProvisionSteward,
   onSavePolicy,
   onRefreshHistory,
 }: GuardrailsDialogProps) {
-  const formKey = `${policy.policy_version}-${policy.caps.perOrderCapLamports}-${policy.caps.dailyCapLamports}-${policy.caps.maxSlippageBps}-${String(policy.caps.frozen)}`;
+  const formKey = [
+    policy.policy_version,
+    policy.caps.perOrderCapLamports,
+    policy.caps.dailyCapLamports,
+    policy.caps.autoApproveThresholdLamports,
+    String(policy.caps.maxSlippageBps),
+    String(policy.caps.frozen),
+    policy.caps.allowedPrograms.join(","),
+  ].join("|");
+  const isVaultFrozen = specState.walletFrozen || policy.caps.frozen;
 
   return (
     <Dialog
@@ -254,7 +264,7 @@ export function GuardrailsDialog({
       }}
     >
       <DialogContent className="max-h-dvh max-w-xl overflow-y-auto">
-        <div className="flex flex-col gap-1 pr-6">
+        <div className="flex flex-col gap-1 pr-8">
           <DialogTitle>Steward Guardrails &amp; Receipts</DialogTitle>
           <DialogDescription>
             Owner-only spending caps, allowed Solana programs, and local swap receipts. Agents cannot change these limits.
@@ -269,16 +279,9 @@ export function GuardrailsDialog({
             </p>
           </div>
           {specState.walletProvisioned ? (
-            <Badge variant={specState.walletFrozen ? "destructive" : "ok"}>
-              {specState.walletFrozen ? "Frozen" : "Provisioned"}
-            </Badge>
+            <Badge variant={isVaultFrozen ? "destructive" : "ok"}>{isVaultFrozen ? "Frozen" : "Provisioned"}</Badge>
           ) : (
-            <Button
-              type="button"
-              size="sm"
-              disabled={busy || specState.approvalInFlight}
-              onClick={onProvisionSteward}
-            >
+            <Button type="button" size="sm" disabled={busy || !canProvision} onClick={onProvisionSteward}>
               Provision Steward Wallet
             </Button>
           )}
@@ -288,8 +291,8 @@ export function GuardrailsDialog({
           <GuardrailsPolicyForm
             key={formKey}
             policy={policy}
+            canSave={!specState.approvalInFlight && specState.guardrailsOpen}
             busy={busy}
-            approvalInFlight={specState.approvalInFlight}
             onSave={onSavePolicy}
           />
         )}

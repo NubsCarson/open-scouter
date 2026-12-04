@@ -3,9 +3,9 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   STEWARD_DEFAULT_TENANT_ID,
+  parseWalletAddress,
   type CustodyHandle,
   type StewardWalletRecord,
-  type WalletAddress,
 } from "@open-scouter/core";
 import {
   StewardWalletStore,
@@ -38,11 +38,12 @@ interface StewardWalletRow {
 }
 
 function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (error: unknown) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
   }
 }
 
@@ -53,7 +54,12 @@ function acquireExclusiveLockFile(lockPath: string): () => void {
     fd = tryOpen();
   } catch (error: unknown) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    const existingRaw = fs.readFileSync(lockPath, "utf8").trim();
+    let existingRaw = "";
+    try {
+      existingRaw = fs.readFileSync(lockPath, "utf8").trim();
+    } catch (readErr: unknown) {
+      if ((readErr as NodeJS.ErrnoException).code !== "ENOENT") throw readErr;
+    }
     const existingPid = Number.parseInt(existingRaw, 10);
     if (Number.isInteger(existingPid) && existingPid > 0 && isProcessAlive(existingPid)) {
       throw new Error(`Lock file ${lockPath} is currently held by live process ${existingPid}.`, { cause: error });
@@ -61,7 +67,16 @@ function acquireExclusiveLockFile(lockPath: string): () => void {
     fs.rmSync(lockPath, { force: true });
     fd = tryOpen();
   }
-  fs.writeFileSync(fd, `${process.pid}\n`, "utf8");
+  try {
+    fs.writeFileSync(fd, `${process.pid}\n`, "utf8");
+  } catch (error: unknown) {
+    try {
+      fs.closeSync(fd);
+    } finally {
+      fs.rmSync(lockPath, { force: true });
+    }
+    throw error;
+  }
   return () => {
     try {
       fs.closeSync(fd);
@@ -128,9 +143,13 @@ export async function verifyLedgerCustody(options: {
     return await withCustodyPort({ password: options.password, tenantId, custodyPort: options.custodyPort }, async (port) => {
       const verifiedPubkeys: string[] = [];
       for (const row of rows) {
+        const ownerAddress = parseWalletAddress(row.owner);
+        if (!ownerAddress) {
+          throw new Error(`Corrupted Steward wallet owner address: ${row.owner}`);
+        }
         const parsed = JSON.parse(row.record) as StewardWalletRecord;
         const verifiedBase58 = await Effect.runPromise(
-          port.verifyRecord(row.owner as WalletAddress, parsed),
+          port.verifyRecord(ownerAddress, parsed),
         );
         if (verifiedBase58 !== pubkeyHexToBase58(parsed.pubkey)) {
           throw new Error("Verified Steward public key does not match persisted record.");
@@ -170,13 +189,15 @@ export async function rewrapLedgerCustody(options: {
   const targetTenant = options.targetTenant ?? STEWARD_DEFAULT_TENANT_ID;
   const dryRun = options.dryRun ?? false;
   const releaseLock = dryRun ? () => undefined : acquireExclusiveLockFile(path.join(resolvedDir, "worker.lock"));
-  const db = new DatabaseSync(dbPath, { readOnly: dryRun });
+  let db: DatabaseSync | null = null;
   try {
-    const integrity = db.prepare("PRAGMA integrity_check").get() as { readonly integrity_check?: string } | undefined;
+    db = new DatabaseSync(dbPath, { readOnly: dryRun });
+    const activeDb = db;
+    const integrity = activeDb.prepare("PRAGMA integrity_check").get() as { readonly integrity_check?: string } | undefined;
     if (integrity?.integrity_check !== "ok") {
       throw new Error("Ledger SQLite integrity check failed.");
     }
-    const rows = readStewardRows(db);
+    const rows = readStewardRows(activeDb);
     return await withCustodyPort({ password: options.password, tenantId: targetTenant, custodyPort: options.custodyPort }, async (port) => {
       let rewrappedCount = 0;
       let skippedAlreadyTarget = 0;
@@ -184,11 +205,15 @@ export async function rewrapLedgerCustody(options: {
       const updates: { readonly owner: string; readonly previous: string; readonly next: string }[] = [];
 
       for (const row of rows) {
+        const ownerAddress = parseWalletAddress(row.owner);
+        if (!ownerAddress) {
+          throw new Error(`Corrupted Steward wallet owner address: ${row.owner}`);
+        }
         const record = JSON.parse(row.record) as StewardWalletRecord;
         let alreadyTarget = false;
         try {
           const verifiedBase58 = await Effect.runPromise(
-            port.verifyRecord(row.owner as WalletAddress, record),
+            port.verifyRecord(ownerAddress, record),
           );
           if (verifiedBase58 === pubkeyHexToBase58(record.pubkey)) {
             alreadyTarget = true;
@@ -202,7 +227,7 @@ export async function rewrapLedgerCustody(options: {
           continue;
         }
         const migrated = await Effect.runPromise(
-          port.rewrapRecord(row.owner as WalletAddress, record, options.sourceTenant),
+          port.rewrapRecord(ownerAddress, record, options.sourceTenant),
         );
         if (migrated.pubkey !== record.pubkey) {
           throw new Error("Custody rewrap changed a wallet public key.");
@@ -213,15 +238,18 @@ export async function rewrapLedgerCustody(options: {
       }
 
       if (!dryRun && updates.length > 0) {
-        db.exec("BEGIN IMMEDIATE");
+        activeDb.exec("BEGIN IMMEDIATE");
         try {
-          const stmt = db.prepare("UPDATE steward_wallets SET record = ? WHERE owner = ? AND record = ?");
+          const stmt = activeDb.prepare("UPDATE steward_wallets SET record = ? WHERE owner = ? AND record = ?");
           for (const item of updates) {
-            stmt.run(item.next, item.owner, item.previous);
+            const res = stmt.run(item.next, item.owner, item.previous);
+            if (Number(res.changes) !== 1) {
+              throw new Error(`Concurrent custody modification detected while rewrapping ${item.owner}.`);
+            }
           }
-          db.exec("COMMIT");
+          activeDb.exec("COMMIT");
         } catch (error: unknown) {
-          db.exec("ROLLBACK");
+          activeDb.exec("ROLLBACK");
           throw error;
         }
       }
@@ -238,8 +266,11 @@ export async function rewrapLedgerCustody(options: {
       };
     });
   } finally {
-    db.close();
-    releaseLock();
+    try {
+      db?.close();
+    } finally {
+      releaseLock();
+    }
   }
 }
 

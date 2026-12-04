@@ -22,9 +22,9 @@ secrets/
 *.log
 __pycache__/
 .DS_Store
-/.wrangler/
 
 # vibestack:start
+node_modules/
 gen/
 .spec-cache/
 .studio/
@@ -32,6 +32,9 @@ dist/
 .vibe/
 .cache/
 .turbo/
+.alchemy/
+.wrangler/
+.worktrees/
 test/__traces__/
 /.claude/
 /CLAUDE.md
@@ -44,4 +47,6 @@ test/__traces__/
 /.grokbot/skills
 /.muse/skills
 /.t3/skills
+/.muse/worktrees/
+/.worktrees.json*
 # vibestack:end

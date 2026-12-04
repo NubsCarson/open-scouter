@@ -93,13 +93,6 @@ export {
   type FlagValues,
   type RegisteredCommand,
 } from "./runner.ts";
-export {
-  createStewardWalletRecord,
-  decodeStrictKdfSalt,
-  rewrapStewardWalletRecord,
-  verifyStewardWalletRecord,
-  type StewardKeystoreContext,
-} from "./steward-crypto.ts";
 
 export function runCli(options: CliRunOptions): Promise<number> {
   return runCliWithCommands({

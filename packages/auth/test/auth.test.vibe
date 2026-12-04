@@ -1,34 +1,421 @@
-// spec/auth/login.md, "Story: Confirm browser sign-in in Telegram and enforce permanent session revocation"
+// spec/auth/pairing.md, "Story: Pair one private Telegram chat per bot with replay protection"; spec/auth/login.md, "Story: Confirm browser sign-in in Telegram and enforce permanent session revocation"
 import { assert, describe, it } from "@effect/vitest"
+import { Schema } from "effect"
 import { AuthPort, parseTelegramUserId, type AuthHandle } from "@open-scouter/core"
 import {
   ACCOUNT_SECURITY_HEADERS,
   AuthStore,
   LoginSpec,
+  PairingSpec,
+  REVIEW_SECURITY_HEADERS,
   createAccountPortalOperations,
   createAuthHandle,
+  createLocalHmacSessionSigner,
+  createPairingService,
   createSyntheticEd25519Identity,
   generateOpaqueSecret,
   localSessionKey,
+  localSessionKeySync,
   makeAuthPortLayer,
+  sha256Hex,
   startLoopbackAccountHttpServer,
   validateBrowserIdentityNamespace,
+  validateJsonRequestBody,
   validateLoopbackRequest,
 } from "../src/index.vibe"
 import { driver as loginDriver } from "./drivers/auth__login.ts"
+import { driver as pairingDriver } from "./drivers/auth__pairing.ts"
 import {
+  createSymlinkForTest,
+  dumpAuthSqliteTablesForTest,
   extractHashToken,
   fileModeOctal,
   portalFetch,
   rawGetFetch,
   rawPostFetch,
   runLoginConformanceCheck,
+  runPairingConformanceCheck,
   withTempStateDir,
 } from "./helpers.ts"
 
+describe('Telegram /link pairing service (spec/auth/pairing.md, "Story: Pair one private Telegram chat per bot with replay protection")', () => {
+  it.effect(
+    'rejects malformed, cross-channel, expired, forwarded, bot, group, stale, and mismatched-sender links before admitting one private DM per bot (spec/auth/pairing.md, "Pairing code issuance, consumption, and DM admission transitions")',
+    () =>
+      effect {
+        const owner = try Effect.try(() => createSyntheticEd25519Identity().wallet)
+        const stranger = try Effect.try(() => createSyntheticEd25519Identity().wallet)
+        let nowMs = 1_730_000_000_000
+        const acceptAfter = Math.floor(nowMs / 1000) - 1
+
+        try tryPromise(() =>
+          withTempStateDir(async (dir) => {
+            const dbPath = `${dir}/application.sqlite3`
+            const store = new AuthStore({ dbPath })
+            try {
+              const pairing = createPairingService({ store, now: () => nowMs })
+              const run = <A, E>(eff: A!E) => runPromise(eff)
+
+              const badCode = await run(
+                pairing.consumePairingCommand("telegram", "123456:111", "1", `/link ${"z".repeat(24)}`),
+              )
+              assert.strictEqual(badCode.paired, false)
+              assert.strictEqual(badCode.text, null)
+
+              const imessageCode = await run(pairing.createPairingCode(owner, "imessage"))
+              const wrongChannel = await run(
+                pairing.consumePairingCommand("telegram", "123456:111", "2", imessageCode.command),
+              )
+              assert.strictEqual(wrongChannel.paired, false)
+
+              const expiredCode = await run(pairing.createPairingCode(owner, "telegram"))
+              store.expirePairingCodesForChannel("telegram")
+              const expiredRes = await run(
+                pairing.consumePairingCommand("telegram", "123456:111", "3", expiredCode.command),
+              )
+              assert.strictEqual(expiredRes.paired, false)
+
+              const valid = await run(pairing.createPairingCode(owner, "telegram"))
+              const rawCode = valid.command.slice(6)
+              const dumpedBefore = dumpAuthSqliteTablesForTest(dbPath).join("\n")
+              assert.strictEqual(dumpedBefore.includes(rawCode), false)
+
+              const forwarded = await run(
+                pairing.consumePairingCommand("telegram", "123456:111", "4", valid.command, {
+                  forwarded: true,
+                  chatType: "private",
+                  senderId: 111,
+                  messageDateSeconds: acceptAfter + 5,
+                  acceptAfterSeconds: acceptAfter,
+                }),
+              )
+              assert.strictEqual(forwarded.paired, false)
+
+              const viaBot = await run(
+                pairing.consumePairingCommand("telegram", "123456:111", "5", valid.command, {
+                  viaBot: true,
+                  chatType: "private",
+                  senderId: 111,
+                  messageDateSeconds: acceptAfter + 5,
+                  acceptAfterSeconds: acceptAfter,
+                }),
+              )
+              assert.strictEqual(viaBot.paired, false)
+
+              const stale = await run(
+                pairing.consumePairingCommand("telegram", "123456:111", "6", valid.command, {
+                  chatType: "private",
+                  senderId: 111,
+                  messageDateSeconds: 1,
+                  acceptAfterSeconds: acceptAfter,
+                }),
+              )
+              assert.strictEqual(stale.paired, false)
+
+              const groupChat = await run(
+                pairing.consumePairingCommand("telegram", "123456:111", "7", valid.command, {
+                  chatType: "group",
+                  senderId: 111,
+                  messageDateSeconds: acceptAfter + 5,
+                  acceptAfterSeconds: acceptAfter,
+                }),
+              )
+              assert.strictEqual(groupChat.paired, false)
+
+              const wrongSender = await run(
+                pairing.consumePairingCommand("telegram", "123456:111", "8", valid.command, {
+                  chatType: "private",
+                  senderId: 222,
+                  messageDateSeconds: acceptAfter + 5,
+                  acceptAfterSeconds: acceptAfter,
+                }),
+              )
+              assert.strictEqual(wrongSender.paired, false)
+              assert.strictEqual(await run(pairing.resolveLinkedWallet("telegram", "123456:111")), null)
+
+              const accepted = await run(
+                pairing.consumePairingCommand("telegram", "123456:111", "10", valid.command, {
+                  chatType: "private",
+                  senderId: 111,
+                  messageDateSeconds: acceptAfter + 5,
+                  acceptAfterSeconds: acceptAfter,
+                }),
+              )
+              assert.strictEqual(accepted.paired, true)
+              assert.strictEqual(accepted.recovered, false)
+              assert.ok(accepted.text?.includes("Paired"))
+              assert.strictEqual(await run(pairing.resolveLinkedWallet("telegram", "123456:111")), owner)
+              assert.strictEqual(await run(pairing.getTelegramPairingWatermark("123456:111")), 10)
+
+              const lostAckRetry = await run(
+                pairing.consumePairingCommand("telegram", "123456:111", "10", valid.command, {
+                  chatType: "private",
+                  senderId: 111,
+                  messageDateSeconds: acceptAfter + 5,
+                  acceptAfterSeconds: acceptAfter,
+                }),
+              )
+              assert.strictEqual(lostAckRetry.paired, true)
+              assert.strictEqual(lostAckRetry.recovered, true)
+              assert.strictEqual(await run(pairing.getTelegramPairingWatermark("123456:111")), 10)
+
+              const wrongCodeRetry = await run(
+                pairing.consumePairingCommand("telegram", "123456:111", "10", "/link wrong-code-retry", {
+                  chatType: "private",
+                  senderId: 111,
+                  messageDateSeconds: acceptAfter + 5,
+                  acceptAfterSeconds: acceptAfter,
+                }),
+              )
+              assert.strictEqual(wrongCodeRetry.paired, false)
+
+              const reuseAtNewMsg = await run(
+                pairing.consumePairingCommand("telegram", "123456:111", "11", valid.command),
+              )
+              assert.strictEqual(reuseAtNewMsg.paired, false)
+
+              const strangerCode = await run(pairing.createPairingCode(stranger, "telegram"))
+              const secondChatSameBot = await run(
+                pairing.consumePairingCommand("telegram", "123456:222", "12", strangerCode.command),
+              )
+              assert.strictEqual(secondChatSameBot.paired, false)
+              assert.strictEqual(secondChatSameBot.text, null)
+              assert.strictEqual(await run(pairing.resolveLinkedWallet("telegram", "123456:222")), null)
+
+              const strangerRebindSameChat = await run(
+                pairing.consumePairingCommand("telegram", "123456:111", "13", strangerCode.command),
+              )
+              assert.strictEqual(strangerRebindSameChat.paired, false)
+
+              const ttlExpired = await run(pairing.createPairingCode(owner, "telegram"))
+              nowMs += 300_000
+              const afterTtl = await run(
+                pairing.consumePairingCommand("telegram", "123456:111", "14", ttlExpired.command),
+              )
+              assert.strictEqual(afterTtl.paired, false)
+            } finally {
+              store.close()
+            }
+
+            const restartedStore = new AuthStore({ dbPath })
+            try {
+              const restarted = createPairingService({ store: restartedStore, now: () => nowMs })
+              const run = <A, E>(eff: A!E) => runPromise(eff)
+
+              assert.strictEqual(
+                await run(
+                  restarted.admitTelegramMessage({
+                    botId: 123456,
+                    chatId: 111,
+                    senderId: 111,
+                    messageId: 9,
+                    fromBot: false,
+                    chatType: "private",
+                  }),
+                ),
+                false,
+              )
+              assert.strictEqual(
+                await run(
+                  restarted.admitTelegramMessage({
+                    botId: 123456,
+                    chatId: 111,
+                    senderId: 111,
+                    messageId: 10,
+                    fromBot: false,
+                    chatType: "private",
+                  }),
+                ),
+                true,
+              )
+              assert.strictEqual(
+                await run(
+                  restarted.admitTelegramMessage({
+                    botId: 123456,
+                    chatId: 222,
+                    senderId: 222,
+                    messageId: 20,
+                    fromBot: false,
+                    chatType: "private",
+                  }),
+                ),
+                false,
+              )
+              assert.strictEqual(
+                await run(
+                  restarted.admitTelegramMessage({
+                    botId: 123456,
+                    chatId: 111,
+                    senderId: 111,
+                    messageId: 21,
+                    fromBot: true,
+                    chatType: "private",
+                  }),
+                ),
+                false,
+              )
+
+              restartedStore.deleteTelegramPairingEvents()
+              assert.strictEqual(
+                await run(
+                  restarted.admitTelegramMessage({
+                    botId: 123456,
+                    chatId: 111,
+                    senderId: 111,
+                    messageId: 5,
+                    fromBot: false,
+                    chatType: "private",
+                  }),
+                ),
+                true,
+              )
+            } finally {
+              restartedStore.close()
+            }
+          }),
+        )
+      },
+  )
+
+  it.effect(
+    'enforces atomic single-bot single-chat pairing under concurrent races and rate-limits failed attempts (spec/auth/pairing.md, "Pairing invariants and replay-fence proofs")',
+    () =>
+      effect {
+        const ownerA = try Effect.try(() => createSyntheticEd25519Identity().wallet)
+        const ownerB = try Effect.try(() => createSyntheticEd25519Identity().wallet)
+        const store = try Effect.try(() => new AuthStore({}))
+        const nowMs = 1_730_000_000_000
+        const pairing = createPairingService({
+          store,
+          now: () => nowMs,
+          failedLinkRateLimit: { maxRequests: 2, windowMs: 60_000 },
+        })
+        const codeA = try pairing.createPairingCode(ownerA, "telegram")
+        const codeB = try pairing.createPairingCode(ownerB, "telegram")
+        const [first, second] = try Effect.all(
+          [
+            pairing.consumePairingCommand("telegram", "999:101", "1", codeA.command),
+            pairing.consumePairingCommand("telegram", "999:202", "2", codeB.command),
+          ],
+          { concurrency: "unbounded" },
+        )
+        const pairedCount = [first, second].filter((r) => r.paired).length
+        const links = try Effect.try(() => store.listTelegramChatLinks())
+
+        const codeC = try pairing.createPairingCode(ownerA, "telegram")
+        const fail1 = try pairing.consumePairingCommand("telegram", "777:303", "1", "/link bad-1")
+        const fail2 = try pairing.consumePairingCommand("telegram", "777:303", "2", "/link bad-2")
+        const throttled = try pairing.consumePairingCommand("telegram", "777:303", "3", codeC.command)
+
+        try Effect.try(() => {
+          assert.strictEqual(pairedCount, 1)
+          assert.strictEqual(links.length, 1)
+          assert.strictEqual(fail1.paired, false)
+          assert.strictEqual(fail2.paired, false)
+          assert.strictEqual(throttled.paired, false)
+          store.close()
+        })
+      },
+  )
+
+  it.effect(
+    'matches pairing spec conformance driver on real SQLite AuthStore and hides SecretPairingCode from PublicPairingView (spec/auth/pairing.md, "Pairing invariants and replay-fence proofs")',
+    () =>
+      effect {
+        try tryPromise(async () => await pairingDriver.reset())
+        const initialView = try tryPromise(async () => await pairingDriver.observe("bot-a"))
+        try Effect.try(() => {
+          assert.strictEqual(initialView.paired, false)
+          assert.strictEqual("activeCode" in initialView, false)
+        })
+
+        const secretCodeA = Schema.decodeUnknownSync(PairingSpec.Schemas.SecretPairingCode)("code-a")
+        const chatIssueRefused = try tryPromise(
+          async () =>
+            await pairingDriver.dispatch("bot-a", { type: "issuePairingCode", code: secretCodeA }, "ChatAgent"),
+        )
+        const ownerIssue = try tryPromise(
+          async () =>
+            await pairingDriver.dispatch(
+              "bot-a",
+              { type: "issuePairingCode", code: secretCodeA },
+              "BrowserOwner",
+            ),
+        )
+        const linked = try tryPromise(
+          async () =>
+            await pairingDriver.dispatch(
+              "bot-a",
+              {
+                type: "consumePairingLink",
+                botId: 1,
+                chatId: 101,
+                senderId: 101,
+                messageId: 10,
+                codeMatched: true,
+                forwarded: false,
+                fromBot: false,
+              },
+              "ChatAgent",
+            ),
+        )
+        const olderRefused = try tryPromise(
+          async () =>
+            await pairingDriver.dispatch(
+              "bot-a",
+              {
+                type: "admitPairedMessage",
+                botId: 1,
+                chatId: 101,
+                senderId: 101,
+                messageId: 5,
+                fromBot: false,
+              },
+              "ChatAgent",
+            ),
+        )
+        const newerAdmitted = try tryPromise(
+          async () =>
+            await pairingDriver.dispatch(
+              "bot-a",
+              {
+                type: "admitPairedMessage",
+                botId: 1,
+                chatId: 101,
+                senderId: 101,
+                messageId: 15,
+                fromBot: false,
+              },
+              "ChatAgent",
+            ),
+        )
+        const malformed = try tryPromise(
+          async () => await pairingDriver.receive!("bot-a", { type: "bogus" }, "ChatAgent"),
+        )
+        const finalView = try tryPromise(async () => await pairingDriver.observe("bot-a"))
+        const conformanceReport = try tryPromise(() => runPairingConformanceCheck())
+        try Effect.try(() => {
+          assert.strictEqual(chatIssueRefused, "refused")
+          assert.strictEqual(ownerIssue, "accepted")
+          assert.strictEqual(linked, "accepted")
+          assert.strictEqual(olderRefused, "refused")
+          assert.strictEqual(newerAdmitted, "accepted")
+          assert.strictEqual(malformed, "refused")
+          assert.strictEqual(finalView.paired, true)
+          assert.strictEqual(finalView.firstPairedMessageId, 10)
+          assert.strictEqual(finalView.admittedMessages, 1)
+          assert.strictEqual(conformanceReport.coverage.uncovered.length, 0)
+          assert.strictEqual(conformanceReport.probes > 0, true)
+          assert.strictEqual(PairingSpec.lawOlderMessageRefusedAfterPairing(PairingSpec.initial, 5), true)
+          assert.strictEqual(PairingSpec.lawSecondChatRefusedForSameBot(PairingSpec.initial, 202, 10), true)
+        })
+      },
+  )
+})
+
 describe('Telegram /login browser admission, Ed25519 sessions, and loopback hardening (spec/auth/login.md, "Story: Confirm browser sign-in in Telegram and enforce permanent session revocation")', () => {
   it.effect(
-    'authenticates Ed25519 challenge-response sessions with SHA-256 digest-only SQLite storage and WAL+FULL durability (spec/auth/login.md, "Login secrets, lifecycle states, and public projection")',
+    'authenticates Ed25519 challenge-response sessions with SHA-256 digest-only SQLite storage, WAL+FULL durability, strict PRAGMA allowlist, and private key symlink checks (spec/auth/login.md, "Login secrets, lifecycle states, and public projection")',
     () =>
       effect {
         try tryPromise(() =>
@@ -38,16 +425,43 @@ describe('Telegram /login browser admission, Ed25519 sessions, and loopback hard
             try {
               assert.strictEqual(String(store.getPragmaValue("journal_mode")).toLowerCase(), "wal")
               assert.strictEqual(store.getPragmaValue("synchronous"), 2)
+              assert.strictEqual(store.getPragmaValue("integrity_check"), "ok")
+              assert.strictEqual("dumpAllStoredStrings" in store, false)
+              assert.throws(() =>
+                (store.getPragmaValue as unknown as (name: string) => unknown)("user_version; DROP TABLE login_links"),
+              )
               assert.strictEqual(fileModeOctal(dbPath), 0o600)
 
               const signingKeyA = await localSessionKey(dir)
               const signingKeyB = await localSessionKey(dir)
+              const signingKeySync = localSessionKeySync(dir)
               assert.strictEqual(signingKeyA, signingKeyB)
+              assert.strictEqual(signingKeyA, signingKeySync)
               assert.strictEqual(signingKeyA.length, 43)
+              assert.strictEqual(fileModeOctal(dir), 0o700)
               assert.strictEqual(fileModeOctal(`${dir}/browser-session-key`), 0o600)
+
+              const symlinkDir = `${dir}/symlink-dir`
+              createSymlinkForTest(dir, symlinkDir)
+              let symlinkRejected = false
+              try {
+                await localSessionKey(symlinkDir)
+              } catch {
+                symlinkRejected = true
+              }
+              assert.strictEqual(symlinkRejected, true)
+              assert.throws(() => localSessionKeySync(symlinkDir))
 
               assert.strictEqual(validateBrowserIdentityNamespace("open-scouter-owner"), "open-scouter-owner")
               assert.throws(() => validateBrowserIdentityNamespace("Invalid_Namespace!"))
+
+              let subSecNow = 1_730_000_000_750
+              const hmacSigner = createLocalHmacSessionSigner(signingKeyA, () => subSecNow, 3_600_000)
+              const createdJwt = await hmacSigner.createSession("u1", "o1", { telegramId: "111" })
+              subSecNow = 1_730_000_000_750 + 3_599_999
+              assert.ok((await hmacSigner.validateSession(createdJwt.token)) !== null)
+              subSecNow = 1_730_000_000_750 + 3_601_000
+              assert.strictEqual(await hmacSigner.validateSession(createdJwt.token), null)
 
               let nowMs = 1_730_000_000_000
               const origin = "http://127.0.0.1:18785"
@@ -113,7 +527,7 @@ describe('Telegram /login browser admission, Ed25519 sessions, and loopback hard
                 },
               )
 
-              const storedDump = store.dumpAllStoredStrings().join("\n")
+              const storedDump = dumpAuthSqliteTablesForTest(dbPath).join("\n")
               assert.strictEqual(storedDump.includes(sessionToken), false)
             } finally {
               store.close()
@@ -124,7 +538,7 @@ describe('Telegram /login browser admission, Ed25519 sessions, and loopback hard
   )
 
   it.effect(
-    'enforces full /login HTTP portal lifecycle, preview non-authority, concurrent exchange atomicity, expiry, denial, reissue revocation, delivery failure, restart survival, and suspended sign-out (spec/auth/login.md, "Login issuance, confirmation, exchange, revocation, and account status transitions")',
+    'enforces full /login HTTP portal lifecycle, concurrent idempotency, strict media-type/content-length guards, rate limits, restart survival, and suspended sign-out (spec/auth/login.md, "Login issuance, confirmation, exchange, revocation, and account status transitions")',
     () =>
       effect {
         try tryPromise(() =>
@@ -215,9 +629,17 @@ describe('Telegram /login browser admission, Ed25519 sessions, and loopback hard
                 return { linkToken, browserSecret, approval: approvals[approvals.length - 1].approval }
               }
 
-              const firstLink = await issueLink()
+              const concurrentEventId = String(++eventSeq)
+              const [raceLinkA, raceLinkB] = await Promise.all([
+                runPromise(portal.auth.issueTelegramLoginLink(tgId("111"), concurrentEventId, "Synthetic user 111")),
+                runPromise(portal.auth.issueTelegramLoginLink(tgId("111"), concurrentEventId, "Synthetic user 111")),
+              ])
+              const issuedLinks = [raceLinkA, raceLinkB].filter((u): u is string => u !== null)
+              assert.strictEqual(issuedLinks.length, 1)
+              const firstLink = extractHashToken(issuedLinks[0])
+
               const duplicateEvent = await runPromise(
-                portal.auth.issueTelegramLoginLink(tgId("111"), String(eventSeq), "Synthetic user 111"),
+                portal.auth.issueTelegramLoginLink(tgId("111"), concurrentEventId, "Synthetic user 111"),
               )
               assert.strictEqual(duplicateEvent, null)
 
@@ -229,6 +651,8 @@ describe('Telegram /login browser admission, Ed25519 sessions, and loopback hard
                 preview.headers.get("content-security-policy"),
                 ACCOUNT_SECURITY_HEADERS["Content-Security-Policy"],
               )
+              assert.strictEqual(REVIEW_SECURITY_HEADERS["Content-Security-Policy"].includes("base-uri 'none'"), true)
+              assert.strictEqual(REVIEW_SECURITY_HEADERS["Content-Security-Policy"].includes("form-action 'none'"), true)
               assert.strictEqual(approvals.length, 0)
 
               const bSecret = generateOpaqueSecret()
@@ -260,6 +684,7 @@ describe('Telegram /login browser admission, Ed25519 sessions, and loopback hard
                 await runPromise(portal.auth.confirmTelegramLogin(tgId("111"), approval, true)),
                 true,
               )
+              assert.strictEqual(portal.store.markLoginLinkFailed(sha256Hex(firstLink)), false)
               assert.strictEqual(
                 await runPromise(portal.auth.confirmTelegramLogin(tgId("111"), approval, true)),
                 false,
@@ -276,7 +701,7 @@ describe('Telegram /login browser admission, Ed25519 sessions, and loopback hard
               const winner = raceReplies.find((r) => r.status === 200)!
               const { token } = winner.json() as { readonly token: string }
 
-              const storedDump = portal.store.dumpAllStoredStrings().join("\n")
+              const storedDump = dumpAuthSqliteTablesForTest(dbPath).join("\n")
               assert.strictEqual(storedDump.includes(firstLink), false)
               assert.strictEqual(storedDump.includes(bSecret), false)
               assert.strictEqual(storedDump.includes(approval), false)
@@ -294,6 +719,37 @@ describe('Telegram /login browser admission, Ed25519 sessions, and loopback hard
               assert.strictEqual(account.organizationId, ownerAccount.organization.id)
               assert.strictEqual(account.telegramId, "111")
               assert.strictEqual(account.fundingEnabled, false)
+
+              assert.strictEqual(
+                validateJsonRequestBody({
+                  contentType: "application/json-evil",
+                  rawBody: "{}",
+                }).ok,
+                false,
+              )
+              assert.strictEqual(
+                validateJsonRequestBody({
+                  contentType: "Application/JSON; charset=utf-8",
+                  rawBody: "{}",
+                }).ok,
+                true,
+              )
+              assert.strictEqual(
+                validateJsonRequestBody({
+                  contentType: "application/json",
+                  contentLengthHeader: "-1",
+                  rawBody: "{}",
+                }).ok,
+                false,
+              )
+              assert.strictEqual(
+                validateJsonRequestBody({
+                  contentType: "application/json",
+                  contentLengthHeader: "",
+                  rawBody: "{}",
+                }).ok,
+                false,
+              )
 
               assert.strictEqual(
                 (await portalFetch(portal.origin, "/api/account", undefined, token, "http://evil.invalid")).status,
@@ -491,7 +947,47 @@ describe('Telegram /login browser admission, Ed25519 sessions, and loopback hard
   )
 
   it.effect(
-    'matches login spec conformance driver and keeps secrets out of PublicLoginView (spec/auth/login.md, "Login invariants, revocation proofs, and witnesses")',
+    'rate-limits auth challenge and portal login endpoints with HTTP 429 (spec/auth/login.md, "Login issuance, confirmation, exchange, revocation, and account status transitions")',
+    () =>
+      effect {
+        const store = try Effect.try(() => new AuthStore({}))
+        const owner = try Effect.try(() => createSyntheticEd25519Identity().wallet)
+        const origin = "http://127.0.0.1:18799"
+        const handle = try createAuthHandle({
+          store,
+          origin,
+          now: () => 1_730_000_000_000,
+          rateLimit: { maxRequests: 2, windowMs: 60_000 },
+        })
+        try handle.issueChallenge(owner, origin)
+        try handle.issueChallenge(owner, origin)
+        const thirdChallenge = try exit(handle.issueChallenge(owner, origin))
+
+        const ops = createAccountPortalOperations(origin, handle)
+        const b1 = try tryPromise(() => ops.beginLogin("bad", "bad"))
+        const b2 = try tryPromise(() => ops.beginLogin("bad", "bad"))
+        const b3 = try tryPromise(() => ops.beginLogin("bad", "bad"))
+        const e1 = try tryPromise(() => ops.exchangeLogin("bad"))
+        const e2 = try tryPromise(() => ops.exchangeLogin("bad"))
+        const e3 = try tryPromise(() => ops.exchangeLogin("bad"))
+
+        try Effect.try(() => {
+          assert.strictEqual(Exit.isFailure(thirdChallenge), true)
+          assert.strictEqual(b1.ok, false)
+          assert.strictEqual(b2.ok, false)
+          assert.strictEqual(b3.ok, false)
+          if (!b3.ok) assert.strictEqual(b3.status, 429)
+          assert.strictEqual(e1.ok, false)
+          assert.strictEqual(e2.ok, false)
+          assert.strictEqual(e3.ok, false)
+          if (!e3.ok) assert.strictEqual(e3.status, 429)
+          store.close()
+        })
+      },
+  )
+
+  it.effect(
+    'matches login spec conformance driver on real SQLite AuthStore and keeps secrets out of PublicLoginView (spec/auth/login.md, "Login invariants, revocation proofs, and witnesses")',
     () =>
       effect {
         try tryPromise(async () => await loginDriver.reset())
@@ -508,7 +1004,12 @@ describe('Telegram /login browser admission, Ed25519 sessions, and loopback hard
           async () =>
             await loginDriver.dispatch(
               "acct-a",
-              { type: "issueLoginLink", tgId: 101, eventId: 1, token: "link-1" },
+              {
+                type: "issueLoginLink",
+                tgId: 101,
+                eventId: 1,
+                token: Schema.decodeUnknownSync(LoginSpec.Schemas.SecretLinkToken)("link-1"),
+              },
               "ChatAgent",
             ),
         )
@@ -516,7 +1017,12 @@ describe('Telegram /login browser admission, Ed25519 sessions, and loopback hard
           async () =>
             await loginDriver.dispatch(
               "acct-a",
-              { type: "beginBrowserLogin", bSecret: "bsec-1", code: 123456, tokenMatches: true },
+              {
+                type: "beginBrowserLogin",
+                bSecret: Schema.decodeUnknownSync(LoginSpec.Schemas.SecretBrowserSecret)("bsec-1"),
+                code: 123456,
+                tokenMatches: true,
+              },
               "BrowserOwner",
             ),
         )
@@ -532,7 +1038,11 @@ describe('Telegram /login browser admission, Ed25519 sessions, and loopback hard
           async () =>
             await loginDriver.dispatch(
               "acct-a",
-              { type: "exchangeBrowserLogin", sToken: "sess-1", secretMatches: true },
+              {
+                type: "exchangeBrowserLogin",
+                sToken: Schema.decodeUnknownSync(LoginSpec.Schemas.SecretSessionToken)("sess-1"),
+                secretMatches: true,
+              },
               "BrowserOwner",
             ),
         )

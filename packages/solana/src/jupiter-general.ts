@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import {
+  ADDRESS_LOOKUP_TABLE_PROGRAM,
   ATA_PROGRAM,
   COMPUTE_BUDGET_PROGRAM,
   FULL_BPS,
@@ -18,12 +19,12 @@ import {
   parseWalletAddress,
   type AgentId,
   type GovernedSolanaSigningGrant,
+  type LiveQuotePreviewDto,
   type MessageDigest,
   type TenantId,
   type WalletAddress,
 } from "@open-scouter/core";
 import {
-  AccountRole,
   address,
   appendTransactionMessageInstructions,
   blockhash,
@@ -39,17 +40,18 @@ import {
   setTransactionMessageLifetimeUsingBlockhash,
   type Address,
   type AddressesByLookupTableAddress,
-  type CompiledTransactionMessage,
   type Instruction,
-  type Transaction,
 } from "@solana/kit";
 import { findAssociatedTokenPda } from "@solana-program/token";
-import type { LiveQuotePreviewDto } from "@open-scouter/core";
 import {
+  accountRole,
+  decodeAddressLookupTable,
   decodeBase64Strict,
   decodeCanonicalMessage,
+  makeTransactionWithSignature,
   minimumOutputBigInt,
   normalizedSolanaMessageDigest,
+  resolveMessageAccounts,
   sha256Hex,
   type FixtureBuild,
   type FixtureInstruction,
@@ -62,6 +64,11 @@ import type {
 
 export const DEFAULT_MAX_SWAP_FEE_LAMPORTS = 5_000_000n;
 export const DEFAULT_MAX_RENT_LOCKED_LAMPORTS = 5_000_000n;
+
+const BASE_SOLANA_FEE_LAMPORTS = 5_000n;
+const DEFAULT_CU_PER_INSTRUCTION = 200_000;
+const MAX_COMPUTE_UNITS = 1_400_000;
+const MAX_SIMULATION_WATCHED_ACCOUNTS = 128;
 
 export const GENERAL_OUTER_PROGRAM_ALLOWLIST: ReadonlySet<string> = new Set<string>([
   JUPITER_PROGRAM,
@@ -83,6 +90,13 @@ export type JupiterGeneralRouteKind =
   | "exact_out_route"
   | "shared_accounts_exact_out_route";
 
+const EXACT_IN_ROUTE_KINDS: ReadonlySet<JupiterGeneralRouteKind> = new Set<JupiterGeneralRouteKind>([
+  "route_v2",
+  "shared_accounts_route_v2",
+  "route",
+  "shared_accounts_route",
+]);
+
 function anchorDiscriminator(name: string): Uint8Array {
   const digest = crypto.createHash("sha256").update(`global:${name}`).digest();
   return new Uint8Array(digest.subarray(0, 8));
@@ -103,10 +117,24 @@ const ROUTE_DISCRIMINATOR_ENTRIES = Object.entries(JUPITER_ROUTE_DISCRIMINATORS)
   readonly [JupiterGeneralRouteKind, Uint8Array]
 >;
 
+export type SplTokenAccountLifecycleState = "uninitialized" | "initialized" | "frozen";
+
 export interface DecodedSplTokenAccount {
   readonly mint: string;
   readonly owner: string;
   readonly amount: bigint;
+  readonly delegate: string | null;
+  readonly state: SplTokenAccountLifecycleState;
+  readonly delegatedAmount: bigint;
+  readonly closeAuthority: string | null;
+}
+
+export interface EncodeSplTokenAccountOptions {
+  readonly isNativeRentLamports?: bigint;
+  readonly delegate?: string | null;
+  readonly delegatedAmount?: bigint;
+  readonly state?: SplTokenAccountLifecycleState;
+  readonly closeAuthority?: string | null;
 }
 
 export interface SimulationTokenBalance {
@@ -114,6 +142,10 @@ export interface SimulationTokenBalance {
   readonly owner: string;
   readonly amount: bigint | string;
   readonly tokenProgram?: string;
+  readonly delegate?: string | null;
+  readonly state?: SplTokenAccountLifecycleState;
+  readonly delegatedAmount?: bigint | string;
+  readonly closeAuthority?: string | null;
 }
 
 export interface SimulationAccountState {
@@ -143,6 +175,7 @@ export interface GeneralSwapMessageInspection {
   readonly outerProgramIds: readonly string[];
   readonly routeKinds: readonly JupiterGeneralRouteKind[];
   readonly resolvedAccountCount: number;
+  readonly estimatedFeeLamports: bigint;
   readonly executionPayloadDigest: MessageDigest;
   readonly messageDigest: MessageDigest;
 }
@@ -225,7 +258,7 @@ export function classifyGeneralJupiterRoute(data: Uint8Array): JupiterGeneralRou
 }
 
 export function decodeSplTokenAccountState(data: Uint8Array): DecodedSplTokenAccount {
-  if (data.length < 72) {
+  if (data.length < 165) {
     throw new SolanaPolicyError({
       code: "simulation_failed",
       message: "Truncated SPL token account data in simulation snapshot",
@@ -236,7 +269,39 @@ export function decodeSplTokenAccountState(data: Uint8Array): DecodedSplTokenAcc
   const owner = decoder.decode(data.subarray(32, 64));
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const amount = view.getBigUint64(64, true);
-  return { mint, owner, amount };
+  const delegateOption = view.getUint32(72, true);
+  if (delegateOption !== 0 && delegateOption !== 1) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: "Invalid SPL token delegate COption tag in simulation snapshot",
+    });
+  }
+  const delegate = delegateOption === 1 ? decoder.decode(data.subarray(76, 108)) : null;
+  const stateByte = data[108];
+  const state: SplTokenAccountLifecycleState =
+    stateByte === 0
+      ? "uninitialized"
+      : stateByte === 1
+        ? "initialized"
+        : stateByte === 2
+          ? "frozen"
+          : (() => {
+              throw new SolanaPolicyError({
+                code: "simulation_failed",
+                message: "Invalid SPL token account state byte in simulation snapshot",
+              });
+            })();
+  const delegatedAmount = view.getBigUint64(121, true);
+  const closeAuthorityOption = view.getUint32(129, true);
+  if (closeAuthorityOption !== 0 && closeAuthorityOption !== 1) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: "Invalid SPL token closeAuthority COption tag in simulation snapshot",
+    });
+  }
+  const closeAuthority =
+    closeAuthorityOption === 1 ? decoder.decode(data.subarray(133, 165)) : null;
+  return { mint, owner, amount, delegate, state, delegatedAmount, closeAuthority };
 }
 
 export function encodeSplTokenAccountData(
@@ -244,8 +309,9 @@ export function encodeSplTokenAccountData(
   owner: string,
   amount: bigint,
   byteLength = 165,
+  options: EncodeSplTokenAccountOptions = {},
 ): Uint8Array {
-  if (byteLength < 72 || amount < 0n) {
+  if (byteLength < 165 || amount < 0n) {
     throw new SolanaPolicyError({
       code: "simulation_failed",
       message: "Invalid SPL token account parameters",
@@ -257,8 +323,22 @@ export function encodeSplTokenAccountData(
   buf.set(encoder.encode(address(owner)), 32);
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   view.setBigUint64(64, amount, true);
-  if (byteLength >= 109) {
-    buf[108] = 1;
+  if (options.delegate) {
+    view.setUint32(72, 1, true);
+    buf.set(encoder.encode(address(options.delegate)), 76);
+  }
+  const state = options.state ?? "initialized";
+  buf[108] = state === "uninitialized" ? 0 : state === "frozen" ? 2 : 1;
+  if (options.isNativeRentLamports !== undefined) {
+    view.setUint32(109, 1, true);
+    view.setBigUint64(113, options.isNativeRentLamports, true);
+  }
+  if (options.delegatedAmount !== undefined) {
+    view.setBigUint64(121, options.delegatedAmount, true);
+  }
+  if (options.closeAuthority) {
+    view.setUint32(129, 1, true);
+    buf.set(encoder.encode(address(options.closeAuthority)), 133);
   }
   return buf;
 }
@@ -291,44 +371,91 @@ function parseNonNegativeBigInt(value: bigint | number | string, label: string):
   });
 }
 
-function resolveGeneralMessageAccounts(
-  compiled: CompiledTransactionMessage,
-  lookupTables: ReadonlyMap<string, readonly string[]>,
-): readonly string[] {
-  const accounts: string[] = [...compiled.staticAccounts];
-  if (compiled.version === 0 && compiled.addressTableLookups) {
-    const writable: string[] = [];
-    const readonlyList: string[] = [];
-    for (const lookup of compiled.addressTableLookups) {
-      const table = lookupTables.get(lookup.lookupTableAddress);
-      if (!table) {
-        throw new SolanaPolicyError({
-          code: "invalid_route",
-          message: `Unknown address lookup table ${lookup.lookupTableAddress}`,
-        });
-      }
-      for (const idx of lookup.writableIndexes) {
-        if (idx < 0 || idx >= table.length) {
-          throw new SolanaPolicyError({
-            code: "invalid_route",
-            message: "Address lookup table writable index out of bounds",
-          });
-        }
-        writable.push(table[idx]);
-      }
-      for (const idx of lookup.readonlyIndexes) {
-        if (idx < 0 || idx >= table.length) {
-          throw new SolanaPolicyError({
-            code: "invalid_route",
-            message: "Address lookup table readonly index out of bounds",
-          });
-        }
-        readonlyList.push(table[idx]);
+interface ComputeBudgetTracker {
+  computeUnitLimit: number | null;
+  computeUnitPriceMicroLamports: bigint;
+}
+
+function validateOuterCompanionInstruction(
+  program: string,
+  ixAccounts: readonly string[],
+  ixData: Uint8Array,
+  signer: WalletAddress,
+  budget: ComputeBudgetTracker,
+): void {
+  if (program === COMPUTE_BUDGET_PROGRAM) {
+    if (ixData.length === 5 && (ixData[0] === 0 || ixData[0] === 4)) {
+      return;
+    }
+    if (ixData.length === 5 && ixData[0] === 2) {
+      const view = new DataView(ixData.buffer, ixData.byteOffset, ixData.byteLength);
+      budget.computeUnitLimit = view.getUint32(1, true);
+      return;
+    }
+    if (ixData.length === 9 && ixData[0] === 3) {
+      const view = new DataView(ixData.buffer, ixData.byteOffset, ixData.byteLength);
+      budget.computeUnitPriceMicroLamports = view.getBigUint64(1, true);
+      return;
+    }
+    throw new SolanaPolicyError({
+      code: "invalid_route",
+      message: "Unsupported ComputeBudget instruction in general swap message",
+    });
+  }
+
+  if (program === ATA_PROGRAM) {
+    const validCreate =
+      ixData.length === 0 || (ixData.length === 1 && (ixData[0] === 0 || ixData[0] === 1));
+    if (!validCreate || ixAccounts.length < 4 || ixAccounts[0] !== signer || ixAccounts[2] !== signer) {
+      throw new SolanaPolicyError({
+        code: "invalid_route",
+        message: "Unsupported ATA instruction in general swap message",
+      });
+    }
+    return;
+  }
+
+  if (program === SYSTEM_PROGRAM) {
+    if (ixData.length !== 12 || ixAccounts.length !== 2 || ixAccounts[0] !== signer) {
+      throw new SolanaPolicyError({
+        code: "invalid_route",
+        message: "Unsupported System instruction in general swap message",
+      });
+    }
+    const view = new DataView(ixData.buffer, ixData.byteOffset, ixData.byteLength);
+    if (view.getUint32(0, true) !== 2) {
+      throw new SolanaPolicyError({
+        code: "invalid_route",
+        message: "Only System Transfer from owner signer is allowed in general swap message",
+      });
+    }
+    return;
+  }
+
+  if (program === TOKEN_PROGRAM || program === TOKEN_2022_PROGRAM) {
+    if (ixData.length === 1 && ixData[0] === 0x11 && ixAccounts.length >= 1) {
+      return;
+    }
+    if (
+      ixData.length === 1 &&
+      ixData[0] === 0x09 &&
+      ixAccounts.length >= 3 &&
+      ixAccounts[1] === signer &&
+      ixAccounts[2] === signer
+    ) {
+      return;
+    }
+    if (ixData.length === 33 && ixData[0] === 0x12 && ixAccounts.length >= 2) {
+      const ownerInData = getAddressDecoder().decode(ixData.subarray(1, 33));
+      if (String(ownerInData) === String(signer)) {
+        return;
       }
     }
-    accounts.push(...writable, ...readonlyList);
+    throw new SolanaPolicyError({
+      code: "invalid_route",
+      message: "Unsupported SPL Token instruction in general swap message",
+    });
   }
-  return accounts;
 }
 
 export function inspectGeneralSwapMessage(
@@ -369,7 +496,11 @@ export function inspectGeneralSwapMessage(
   }
 
   const lookupTables = params.lookupTables ?? new Map<string, readonly string[]>();
-  const allAccounts = resolveGeneralMessageAccounts(compiled, lookupTables);
+  const allAccounts = resolveMessageAccounts(
+    compiled,
+    lookupTables,
+    (message) => new SolanaPolicyError({ code: "invalid_route", message }),
+  );
   if (compiled.instructions.length === 0) {
     throw new SolanaPolicyError({
       code: "invalid_route",
@@ -379,6 +510,10 @@ export function inspectGeneralSwapMessage(
 
   const outerProgramIds: string[] = [];
   const routeKinds: JupiterGeneralRouteKind[] = [];
+  const budget: ComputeBudgetTracker = {
+    computeUnitLimit: null,
+    computeUnitPriceMicroLamports: 0n,
+  };
 
   for (const ix of compiled.instructions) {
     const program = allAccounts[ix.programAddressIndex];
@@ -389,6 +524,7 @@ export function inspectGeneralSwapMessage(
       });
     }
     outerProgramIds.push(program);
+    const ixAccounts: string[] = [];
     for (const index of ix.accountIndices ?? []) {
       if (index < 0 || index >= allAccounts.length || !allAccounts[index]) {
         throw new SolanaPolicyError({
@@ -396,9 +532,10 @@ export function inspectGeneralSwapMessage(
           message: "Instruction account index out of bounds in general swap message",
         });
       }
+      ixAccounts.push(allAccounts[index]);
     }
+    const ixData = ix.data ? new Uint8Array(ix.data) : new Uint8Array(0);
     if (program === JUPITER_PROGRAM) {
-      const ixData = ix.data ? new Uint8Array(ix.data) : new Uint8Array(0);
       const routeKind = classifyGeneralJupiterRoute(ixData);
       if (routeKind === null) {
         throw new SolanaPolicyError({
@@ -407,7 +544,9 @@ export function inspectGeneralSwapMessage(
         });
       }
       routeKinds.push(routeKind);
+      continue;
     }
+    validateOuterCompanionInstruction(program, ixAccounts, ixData, signer, budget);
   }
 
   if (routeKinds.length === 0) {
@@ -417,6 +556,13 @@ export function inspectGeneralSwapMessage(
     });
   }
 
+  const nonBudgetIxCount = outerProgramIds.filter((id) => id !== COMPUTE_BUDGET_PROGRAM).length;
+  const effectiveCuLimit =
+    budget.computeUnitLimit ?? Math.min(MAX_COMPUTE_UNITS, Math.max(1, nonBudgetIxCount) * DEFAULT_CU_PER_INSTRUCTION);
+  const priorityFeeLamports =
+    (BigInt(effectiveCuLimit) * budget.computeUnitPriceMicroLamports + 999_999n) / 1_000_000n;
+  const estimatedFeeLamports = BASE_SOLANA_FEE_LAMPORTS + priorityFeeLamports;
+
   const executionPayloadDigest = sha256Hex(params.messageBytes);
   const messageDigest = normalizedSolanaMessageDigest(params.messageBytes);
 
@@ -425,6 +571,7 @@ export function inspectGeneralSwapMessage(
     outerProgramIds,
     routeKinds,
     resolvedAccountCount: allAccounts.length,
+    estimatedFeeLamports,
     executionPayloadDigest,
     messageDigest,
   };
@@ -465,11 +612,18 @@ function parseSimulationAccount(
 
   const rawBytes = decodeRawAccountData(entry.data);
   const decodedFromData = rawBytes !== null ? decodeSplTokenAccountState(rawBytes) : null;
-  const fromStruct = entry.tokenBalance
+  const fromStruct: DecodedSplTokenAccount | null = entry.tokenBalance
     ? {
         mint: entry.tokenBalance.mint,
         owner: entry.tokenBalance.owner,
         amount: parseNonNegativeBigInt(entry.tokenBalance.amount, "token balance"),
+        delegate: entry.tokenBalance.delegate ?? null,
+        state: entry.tokenBalance.state ?? "initialized",
+        delegatedAmount:
+          entry.tokenBalance.delegatedAmount !== undefined
+            ? parseNonNegativeBigInt(entry.tokenBalance.delegatedAmount, "delegatedAmount")
+            : 0n,
+        closeAuthority: entry.tokenBalance.closeAuthority ?? null,
       }
     : null;
 
@@ -477,7 +631,11 @@ function parseSimulationAccount(
     if (
       decodedFromData.mint !== fromStruct.mint ||
       decodedFromData.owner !== fromStruct.owner ||
-      decodedFromData.amount !== fromStruct.amount
+      decodedFromData.amount !== fromStruct.amount ||
+      decodedFromData.delegate !== fromStruct.delegate ||
+      decodedFromData.state !== fromStruct.state ||
+      decodedFromData.delegatedAmount !== fromStruct.delegatedAmount ||
+      decodedFromData.closeAuthority !== fromStruct.closeAuthority
     ) {
       throw new SolanaPolicyError({
         code: "simulation_failed",
@@ -556,6 +714,51 @@ function tokenAccountRentLamports(acct: ParsedSimulationAccount): bigint {
     return acct.lamports - acct.token.amount;
   }
   return acct.lamports;
+}
+
+function assertTokenAuthoritiesSafe(
+  pubkey: string,
+  owner: WalletAddress,
+  preTok: DecodedSplTokenAccount | null,
+  postTok: DecodedSplTokenAccount,
+): void {
+  if (postTok.state === "frozen" && preTok?.state !== "frozen") {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: `Owner token account ${pubkey} was frozen during swap simulation`,
+    });
+  }
+  if (postTok.state === "uninitialized") {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: `Owner token account ${pubkey} became uninitialized during swap simulation`,
+    });
+  }
+  const preDelegate = preTok?.delegate ?? null;
+  if (postTok.delegate !== null && postTok.delegate !== preDelegate) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: `Owner token account ${pubkey} delegate was mutated during swap simulation`,
+    });
+  }
+  const preDelegated = preTok?.delegatedAmount ?? 0n;
+  if (postTok.delegatedAmount > preDelegated) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: `Owner token account ${pubkey} delegatedAmount increased during swap simulation`,
+    });
+  }
+  const preCloseAuth = preTok?.closeAuthority ?? null;
+  if (
+    postTok.closeAuthority !== null &&
+    postTok.closeAuthority !== owner &&
+    postTok.closeAuthority !== preCloseAuth
+  ) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: `Owner token account ${pubkey} closeAuthority was assigned to a non-owner during swap simulation`,
+    });
+  }
 }
 
 interface VerifiedBalanceOutcome {
@@ -770,6 +973,12 @@ export function verifyGeneralSwapSimulationDeltas(
       message: "Owner native SOL account missing from pre or post simulation snapshot",
     });
   }
+  if (preOwnerSol.owner !== SYSTEM_PROGRAM || postOwnerSol.owner !== SYSTEM_PROGRAM) {
+    throw new SolanaPolicyError({
+      code: "simulation_failed",
+      message: "Owner wallet account program ownership was mutated during swap simulation",
+    });
+  }
   const nativeSolDeltaLamports = postOwnerSol.lamports - preOwnerSol.lamports;
 
   const ownerTokenKeys = new Set<string>();
@@ -806,9 +1015,20 @@ export function verifyGeneralSwapSimulationDeltas(
         message: `Owner token account ${pubkey} mint was mutated during swap simulation`,
       });
     }
+    if (postTok) {
+      assertTokenAuthoritiesSafe(pubkey, expected.owner, preTok, postTok);
+    }
 
     const mint = (preTok ?? postTok)?.mint;
     if (!mint) continue;
+    const isUnrelatedMint =
+      mint !== expected.inputMint && mint !== expected.outputMint && mint !== WRAPPED_SOL_MINT;
+    if (preTok && !postTok && isUnrelatedMint) {
+      throw new SolanaPolicyError({
+        code: "simulation_failed",
+        message: `Unexpected closure of unrelated owner token account ${pubkey} (${mint})`,
+      });
+    }
     const preAmt = preTok ? preTok.amount : 0n;
     const postAmt = postTok ? postTok.amount : 0n;
     const accountDelta = postAmt - preAmt;
@@ -824,14 +1044,7 @@ export function verifyGeneralSwapSimulationDeltas(
         message: `Unexpected outflow of ${(-accountDelta).toString()} atoms from unrelated owner token account ${pubkey} (${mint})`,
       });
     }
-    if (
-      !preTok &&
-      postTok &&
-      mint !== expected.inputMint &&
-      mint !== expected.outputMint &&
-      mint !== WRAPPED_SOL_MINT &&
-      postRent > 0n
-    ) {
+    if (!preTok && postTok && isUnrelatedMint && postRent > 0n) {
       throw new SolanaPolicyError({
         code: "simulation_failed",
         message: `Unexpected rent paid to create unrelated owner token account ${pubkey} (${mint})`,
@@ -900,6 +1113,7 @@ export function verifyGeneralBuildQuote(
   outputMint: string,
   amount: bigint,
   slippageBps: number,
+  expectedTaker?: string,
 ): DecodedGeneralBuildQuote {
   if (!isWalletAddress(inputMint) || !isWalletAddress(outputMint) || inputMint === outputMint) {
     throw new SolanaPolicyError({
@@ -911,6 +1125,12 @@ export function verifyGeneralBuildQuote(
     throw new SolanaPolicyError({
       code: "invalid_route",
       message: "Unsupported general Jupiter swap amount or slippage",
+    });
+  }
+  if (expectedTaker !== undefined && build.taker !== expectedTaker) {
+    throw new SolanaPolicyError({
+      code: "invalid_route",
+      message: "General Jupiter build taker does not match expected wallet",
     });
   }
   if (build.tipInstruction || (build.otherInstructions && build.otherInstructions.length > 0)) {
@@ -928,10 +1148,10 @@ export function verifyGeneralBuildQuote(
   }
   const ixBytes = decodeBase64Strict(swap.data);
   const routeKind = classifyGeneralJupiterRoute(ixBytes);
-  if (routeKind === null) {
+  if (routeKind === null || !EXACT_IN_ROUTE_KINDS.has(routeKind)) {
     throw new SolanaPolicyError({
       code: "invalid_route",
-      message: "Unrecognized Jupiter route discriminator in general build",
+      message: "Unrecognized or non-ExactIn Jupiter route discriminator in general build",
     });
   }
   if (
@@ -970,6 +1190,33 @@ export function verifyGeneralBuildQuote(
   };
 }
 
+function freezeGeneralSigningGrant(
+  inspection: GeneralSwapMessageInspection,
+  proof: GeneralSwapSimulationProof,
+  meta: {
+    readonly tenantId?: TenantId;
+    readonly agentId?: AgentId;
+    readonly chainId?: string;
+  },
+): GeneralGovernedSolanaSigningGrant {
+  return Object.freeze({
+    [GOVERNED_SOLANA_SIGNING_GRANT_BRAND]: true as const,
+    tenantId: meta.tenantId ?? asTenantId(STEWARD_DEFAULT_TENANT_ID),
+    agentId: meta.agentId ?? asAgentId(inspection.signer),
+    chainId: meta.chainId ?? "solana:mainnet-sim",
+    broadcast: false as const,
+    executionPayloadDigest: inspection.executionPayloadDigest,
+    messageDigest: inspection.messageDigest,
+    signer: inspection.signer,
+    decodedInputMint: proof.inputMint,
+    decodedOutputMint: proof.outputMint,
+    decodedInputAmount: proof.inputSpentAtomic.toString(),
+    decodedMinimumOutput: proof.minimumOutputAtomic.toString(),
+    decodedSlippageBps: proof.slippageBps,
+    verificationTier: "general-jupiter-sim" as const,
+  });
+}
+
 export function mintGeneralGovernedSolanaSigningGrant(
   params: MintGeneralGrantParams,
 ): GeneralGovernedSolanaSigningGrant {
@@ -983,22 +1230,7 @@ export function mintGeneralGovernedSolanaSigningGrant(
     params.postAccounts,
     params.expected,
   );
-  return Object.freeze({
-    [GOVERNED_SOLANA_SIGNING_GRANT_BRAND]: true as const,
-    tenantId: params.tenantId ?? asTenantId(STEWARD_DEFAULT_TENANT_ID),
-    agentId: params.agentId ?? asAgentId(inspection.signer),
-    chainId: params.chainId ?? "solana:mainnet-sim",
-    broadcast: false as const,
-    executionPayloadDigest: inspection.executionPayloadDigest,
-    messageDigest: inspection.messageDigest,
-    signer: inspection.signer,
-    decodedInputMint: proof.inputMint,
-    decodedOutputMint: proof.outputMint,
-    decodedInputAmount: proof.inputSpentAtomic.toString(),
-    decodedMinimumOutput: proof.minimumOutputAtomic.toString(),
-    decodedSlippageBps: proof.slippageBps,
-    verificationTier: "general-jupiter-sim" as const,
-  });
+  return freezeGeneralSigningGrant(inspection, proof, params);
 }
 
 export interface CompiledGeneralV0Transaction {
@@ -1028,6 +1260,9 @@ export interface GeneralJupiterBuildClient {
 export interface GeneralSolanaSimulationRpcClient {
   getLatestBlockhash(): Promise<RpcLatestBlockhash>;
   getBalance(wallet: WalletAddress): Promise<bigint>;
+  getMultipleAccounts(
+    addresses: readonly string[],
+  ): Promise<Readonly<Record<string, RpcAccountInfo | null>>>;
   getAllTokenAccountsByOwner(wallet: WalletAddress): Promise<readonly RpcAccountInfo[]>;
   simulateTransactionWithAccounts(
     wireBase64: string,
@@ -1067,15 +1302,6 @@ export interface LiveGeneralSwapVerificationResult {
   readonly mainnetSendEnabled: false;
 }
 
-const MAX_SIMULATION_WATCHED_ACCOUNTS = 128;
-
-function instructionRole(isSigner: boolean, isWritable: boolean): AccountRole {
-  if (isSigner && isWritable) return AccountRole.WRITABLE_SIGNER;
-  if (isSigner) return AccountRole.READONLY_SIGNER;
-  if (isWritable) return AccountRole.WRITABLE;
-  return AccountRole.READONLY;
-}
-
 function toKitInstruction(raw: FixtureInstruction): Instruction {
   if (!isWalletAddress(raw.programId)) {
     throw new SolanaPolicyError({
@@ -1094,7 +1320,7 @@ function toKitInstruction(raw: FixtureInstruction): Instruction {
       }
       return {
         address: address(meta.pubkey),
-        role: instructionRole(meta.isSigner, meta.isWritable),
+        role: accountRole(meta.isSigner, meta.isWritable),
       };
     }),
     data: decodeBase64Strict(raw.data),
@@ -1131,12 +1357,7 @@ export function buildUnsignedV0TransactionWire(
       message: "Invalid fee payer address for unsigned v0 wire transaction",
     });
   }
-  const unsignedTx = {
-    messageBytes,
-    signatures: {
-      [address(payer)]: new Uint8Array(64),
-    },
-  } as unknown as Transaction;
+  const unsignedTx = makeTransactionWithSignature(messageBytes, address(payer), new Uint8Array(64));
   return new Uint8Array(getTransactionEncoder().encode(unsignedTx));
 }
 
@@ -1144,6 +1365,7 @@ export function compileJupiterBuildToV0Message(
   build: FixtureBuild,
   payer: WalletAddress,
   recentBlockhash: string,
+  verifiedLookupTables?: ReadonlyMap<string, readonly string[]>,
 ): CompiledGeneralV0Transaction {
   if (!isWalletAddress(payer)) {
     throw new SolanaPolicyError({
@@ -1174,7 +1396,10 @@ export function compileJupiterBuildToV0Message(
 
   const lookupTables = new Map<string, readonly string[]>();
   const lookupTableAddresses: Record<Address, Address[]> = {};
-  for (const [tableAddr, entries] of Object.entries(build.addressesByLookupTableAddress ?? {})) {
+  const rawLutEntries: readonly (readonly [string, readonly string[]])[] = verifiedLookupTables
+    ? Array.from(verifiedLookupTables.entries())
+    : Object.entries(build.addressesByLookupTableAddress ?? {});
+  for (const [tableAddr, entries] of rawLutEntries) {
     if (!isWalletAddress(tableAddr)) {
       throw new SolanaPolicyError({
         code: "invalid_route",
@@ -1213,7 +1438,11 @@ export function compileJupiterBuildToV0Message(
   const messageBytes = new Uint8Array(getCompiledTransactionMessageEncoder().encode(compiled));
   const unsignedWireBytes = buildUnsignedV0TransactionWire(messageBytes, payer);
   const unsignedWireBase64 = Buffer.from(unsignedWireBytes).toString("base64");
-  const resolvedAccounts = resolveGeneralMessageAccounts(compiled, lookupTables);
+  const resolvedAccounts = resolveMessageAccounts(
+    compiled,
+    lookupTables,
+    (message) => new SolanaPolicyError({ code: "invalid_route", message }),
+  );
 
   return {
     messageBytes,
@@ -1223,6 +1452,63 @@ export function compileJupiterBuildToV0Message(
     resolvedAccounts,
     recentBlockhash,
   };
+}
+
+async function loadRpcVerifiedLookupTables(
+  build: FixtureBuild,
+  rpc: GeneralSolanaSimulationRpcClient,
+): Promise<ReadonlyMap<string, readonly string[]>> {
+  const claimed = build.addressesByLookupTableAddress ?? {};
+  const altAddresses = Object.keys(claimed);
+  const verified = new Map<string, readonly string[]>();
+  if (altAddresses.length === 0) {
+    return verified;
+  }
+  for (const altAddr of altAddresses) {
+    if (!isWalletAddress(altAddr)) {
+      throw new SolanaPolicyError({
+        code: "invalid_route",
+        message: `Invalid lookup table address ${altAddr} in Jupiter build`,
+      });
+    }
+  }
+  const fetched = await rpc.getMultipleAccounts(altAddresses);
+  for (const altAddr of altAddresses) {
+    const info = Object.hasOwn(fetched, altAddr) ? fetched[altAddr] : null;
+    if (!info || info.owner !== ADDRESS_LOOKUP_TABLE_PROGRAM) {
+      throw new SolanaPolicyError({
+        code: "invalid_route",
+        message: `On-chain address lookup table ${altAddr} missing or not owned by AddressLookupTable program`,
+      });
+    }
+    let decoded: readonly Address[];
+    try {
+      decoded = decodeAddressLookupTable(decodeBase64Strict(info.dataBase64));
+    } catch (error) {
+      throw new SolanaPolicyError({
+        code: "invalid_route",
+        message: `Failed to decode on-chain address lookup table ${altAddr}: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+    const onchainList = decoded.map((addr) => String(addr));
+    const claimedList = claimed[altAddr] ?? [];
+    if (claimedList.length > onchainList.length) {
+      throw new SolanaPolicyError({
+        code: "invalid_route",
+        message: `Jupiter build lookup table ${altAddr} claims more entries than on-chain state`,
+      });
+    }
+    for (let i = 0; i < claimedList.length; i += 1) {
+      if (claimedList[i] !== onchainList[i]) {
+        throw new SolanaPolicyError({
+          code: "invalid_route",
+          message: `Jupiter build lookup table ${altAddr} entry ${i} disagrees with on-chain RPC state`,
+        });
+      }
+    }
+    verified.set(altAddr, onchainList);
+  }
+  return verified;
 }
 
 async function deriveAtaForProgram(
@@ -1260,23 +1546,34 @@ function selectWatchedSimulationAddresses(params: {
   const resolvedSet = new Set(params.resolvedAccounts);
   const watched: string[] = [];
   const seen = new Set<string>();
-  const add = (pubkey: string): void => {
+  const addRequired = (pubkey: string, label: string): void => {
+    if (seen.has(pubkey)) return;
+    if (watched.length >= MAX_SIMULATION_WATCHED_ACCOUNTS) {
+      throw new SolanaPolicyError({
+        code: "simulation_failed",
+        message: `Required ${label} ${pubkey} exceeds simulation watched-account cap (${MAX_SIMULATION_WATCHED_ACCOUNTS})`,
+      });
+    }
+    seen.add(pubkey);
+    watched.push(pubkey);
+  };
+  const addOptional = (pubkey: string): void => {
     if (seen.has(pubkey) || watched.length >= MAX_SIMULATION_WATCHED_ACCOUNTS) return;
     seen.add(pubkey);
     watched.push(pubkey);
   };
 
-  add(params.taker);
+  addRequired(params.taker, "owner wallet");
   for (const acct of params.ownerTokenAccounts) {
     if (resolvedSet.has(acct.pubkey)) {
-      add(acct.pubkey);
+      addRequired(acct.pubkey, "referenced owner token account");
     }
   }
   for (const ata of params.candidateAtas) {
-    add(ata);
+    addRequired(ata, "candidate ATA");
   }
   for (const acct of params.ownerTokenAccounts) {
-    add(acct.pubkey);
+    addOptional(acct.pubkey);
   }
   return watched;
 }
@@ -1293,27 +1590,36 @@ export async function verifyLiveGeneralJupiterSwap(
   });
 
   const blockhashFromBuild = decodeBuildBlockhash(buildResult.build);
-  const recentBlockhash = blockhashFromBuild ?? (await params.rpc.getLatestBlockhash()).blockhash;
-  const compiled = compileJupiterBuildToV0Message(buildResult.build, params.taker, recentBlockhash);
+  const [recentBlockhash, verifiedLookupTables, ownerPreLamports, ownerTokenAccounts, derivedAtas] =
+    await Promise.all([
+      blockhashFromBuild
+        ? Promise.resolve(blockhashFromBuild)
+        : params.rpc.getLatestBlockhash().then((bh) => bh.blockhash),
+      loadRpcVerifiedLookupTables(buildResult.build, params.rpc),
+      params.rpc.getBalance(params.taker),
+      params.rpc.getAllTokenAccountsByOwner(params.taker),
+      Promise.all([
+        deriveAtaForProgram(params.taker, params.inputMint, TOKEN_PROGRAM),
+        deriveAtaForProgram(params.taker, params.inputMint, TOKEN_2022_PROGRAM),
+        deriveAtaForProgram(params.taker, params.outputMint, TOKEN_PROGRAM),
+        deriveAtaForProgram(params.taker, params.outputMint, TOKEN_2022_PROGRAM),
+        deriveAtaForProgram(params.taker, WRAPPED_SOL_MINT, TOKEN_PROGRAM),
+        deriveAtaForProgram(params.taker, WRAPPED_SOL_MINT, TOKEN_2022_PROGRAM),
+      ]),
+    ]);
+
+  const compiled = compileJupiterBuildToV0Message(
+    buildResult.build,
+    params.taker,
+    recentBlockhash,
+    verifiedLookupTables,
+  );
 
   const inspection = inspectGeneralSwapMessage({
     messageBytes: compiled.messageBytes,
-    lookupTables: compiled.lookupTables,
+    lookupTables: verifiedLookupTables,
     expectedOwner: params.taker,
   });
-
-  const [ownerPreLamports, ownerTokenAccounts, derivedAtas] = await Promise.all([
-    params.rpc.getBalance(params.taker),
-    params.rpc.getAllTokenAccountsByOwner(params.taker),
-    Promise.all([
-      deriveAtaForProgram(params.taker, params.inputMint, TOKEN_PROGRAM),
-      deriveAtaForProgram(params.taker, params.inputMint, TOKEN_2022_PROGRAM),
-      deriveAtaForProgram(params.taker, params.outputMint, TOKEN_PROGRAM),
-      deriveAtaForProgram(params.taker, params.outputMint, TOKEN_2022_PROGRAM),
-      deriveAtaForProgram(params.taker, WRAPPED_SOL_MINT, TOKEN_PROGRAM),
-      deriveAtaForProgram(params.taker, WRAPPED_SOL_MINT, TOKEN_2022_PROGRAM),
-    ]),
-  ]);
 
   const candidateAtas = [...derivedAtas, ...collectSetupCreatedAtas(buildResult.build)];
   const watchedAddresses = selectWatchedSimulationAddresses({
@@ -1378,19 +1684,11 @@ export async function verifyLiveGeneralJupiterSwap(
     slippageBps: buildResult.decoded.slippageBps,
     maxFeeLamports: params.maxFeeLamports,
     maxRentLockedLamports: params.maxRentLockedLamports,
+    feeLamports: inspection.estimatedFeeLamports,
   };
 
   const simulationProof = verifyGeneralSwapSimulationDeltas(preAccounts, postAccounts, expected);
-  const grant = mintGeneralGovernedSolanaSigningGrant({
-    messageBytes: compiled.messageBytes,
-    lookupTables: compiled.lookupTables,
-    preAccounts,
-    postAccounts,
-    expected,
-    tenantId: params.tenantId,
-    agentId: params.agentId,
-    chainId: params.chainId,
-  });
+  const grant = freezeGeneralSigningGrant(inspection, simulationProof, params);
 
   return {
     buildResult,

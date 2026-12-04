@@ -1,23 +1,18 @@
-import { useState, useSyncExternalStore } from "react";
+import { Spinner } from "@repo/ui";
+import { Suspense, lazy, useState, useSyncExternalStore } from "react";
 import { initial } from "../gen/web.effect.vibe";
 import { useMachine } from "../gen/web.react.ts";
 import { AgentConnectHero } from "./components/AgentConnectHero.tsx";
 import { ApprovalCheckpointCard } from "./components/ApprovalCheckpointCard.tsx";
-import { GuardrailsDialog } from "./components/GuardrailsDialog.tsx";
 import { LoginCheckpointCard } from "./components/LoginCheckpointCard.tsx";
 import { MinimalFooter } from "./components/MinimalFooter.tsx";
 import { MinimalHeader } from "./components/MinimalHeader.tsx";
 import { resolveSiteOrigin } from "./workspace-actions.ts";
 import { createWorkspaceController, type WorkspaceController } from "./workspace-controller.ts";
 
-let defaultController: WorkspaceController | null = null;
-
-function getDefaultController(): WorkspaceController {
-  if (!defaultController) {
-    defaultController = createWorkspaceController();
-  }
-  return defaultController;
-}
+const LazyGuardrailsDialog = lazy(() =>
+  import("./components/GuardrailsDialog.tsx").then((mod) => ({ default: mod.GuardrailsDialog })),
+);
 
 function readInitialTheme(): "dark" | "light" {
   if (typeof document !== "undefined" && document.documentElement.classList.contains("light")) {
@@ -31,7 +26,8 @@ export interface AppProps {
 }
 
 export function App({ controller }: AppProps) {
-  const activeController = controller ?? getDefaultController();
+  const [ownedController] = useState<WorkspaceController>(() => controller ?? createWorkspaceController());
+  const activeController = controller ?? ownedController;
   const { state: liveSpecState, can } = useMachine(activeController.runtime);
   const specState = liveSpecState ?? initial;
   const details = useSyncExternalStore(
@@ -58,6 +54,10 @@ export function App({ controller }: AppProps) {
         connectionMode={details.connectionMode}
         ownerWallet={details.ownerWallet}
         stewardWallet={details.stewardWallet}
+        canAuthenticate={can({ type: "authenticateOwner" })}
+        canProvision={can({ type: "provisionStewardWallet" })}
+        canToggleGuardrails={can({ type: "toggleGuardrailsDialog" })}
+        canSignOut={can({ type: "signOutAccount" })}
         theme={theme}
         busy={details.busy}
         onConnect={() => {
@@ -72,14 +72,18 @@ export function App({ controller }: AppProps) {
         onToggleTheme={toggleTheme}
       />
 
-      <main id="main" className="mx-auto flex w-full max-w-3xl flex-1 flex-col justify-center px-5 py-12 sm:px-8 sm:py-20">
+      <main
+        id="main"
+        className="mx-auto flex w-full max-w-3xl flex-1 flex-col justify-center px-5 py-12 sm:px-8 sm:py-20"
+      >
         <ApprovalCheckpointCard
           specState={specState}
+          policyFrozen={details.policy.caps.frozen}
           requestedReviewId={details.requestedReviewId}
           review={details.activeReview}
           digestVerification={details.digestVerification}
           lastSubmissionKey={details.lastSubmissionKey}
-          canApprove={can({ type: "beginStewardApproval" })}
+          canApprove={can({ type: "beginStewardApproval" }) && !details.policy.caps.frozen}
           canCancel={can({ type: "cancelReview" })}
           busy={details.busy}
           onConnectAndLoadReview={() => {
@@ -98,6 +102,9 @@ export function App({ controller }: AppProps) {
           hasPendingLinkToken={details.hasPendingLinkToken}
           accountCode={details.accountCode}
           account={details.account}
+          canBeginLogin={can({ type: "startTelegramLogin", code: 123456 })}
+          canCompleteLogin={can({ type: "completeTelegramLogin" })}
+          canSignOut={can({ type: "signOutAccount" })}
           busy={details.busy}
           onBeginTelegramLogin={() => {
             void activeController.beginTelegramLogin();
@@ -115,6 +122,8 @@ export function App({ controller }: AppProps) {
           specState={specState}
           pairingCode={details.pairingCode}
           notice={details.notice}
+          canToggleTelegram={can({ type: "toggleTelegramPanel" })}
+          canConfirmPaired={can({ type: "confirmTelegramPaired" })}
           busy={details.busy}
           onCopyPrompt={() => {
             void activeController.copySkillPrompt(origin);
@@ -146,25 +155,40 @@ export function App({ controller }: AppProps) {
         }}
       />
 
-      <GuardrailsDialog
-        specState={specState}
-        stewardWallet={details.stewardWallet}
-        policy={details.policy}
-        actions={details.actions}
-        busy={details.busy}
-        onClose={() => {
-          void activeController.toggleGuardrailsDialog();
-        }}
-        onProvisionSteward={() => {
-          void activeController.provisionStewardWallet();
-        }}
-        onSavePolicy={(input) => {
-          void activeController.saveStewardPolicy(input);
-        }}
-        onRefreshHistory={() => {
-          void activeController.refreshHistory();
-        }}
-      />
+      {specState.guardrailsOpen && (
+        <Suspense
+          fallback={
+            <div
+              role="status"
+              aria-label="Loading Steward guardrails"
+              className="fixed inset-0 z-overlay flex items-center justify-center bg-background/80 backdrop-blur-xs"
+            >
+              <Spinner />
+            </div>
+          }
+        >
+          <LazyGuardrailsDialog
+            specState={specState}
+            stewardWallet={details.stewardWallet}
+            policy={details.policy}
+            actions={details.actions}
+            canProvision={can({ type: "provisionStewardWallet" })}
+            busy={details.busy}
+            onClose={() => {
+              void activeController.toggleGuardrailsDialog();
+            }}
+            onProvisionSteward={() => {
+              void activeController.provisionStewardWallet();
+            }}
+            onSavePolicy={(input) => {
+              void activeController.saveStewardPolicy(input);
+            }}
+            onRefreshHistory={() => {
+              void activeController.refreshHistory();
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

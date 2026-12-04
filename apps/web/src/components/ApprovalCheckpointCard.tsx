@@ -1,4 +1,4 @@
-import { Alert, AlertDescription, AlertTitle, Badge, Button, Spinner } from "@repo/ui";
+import { Alert, AlertDescription, AlertTitle, Badge, Button } from "@repo/ui";
 import type { PlanId, SwapPlanReviewDto } from "@open-scouter/core";
 import type { WorkspaceState } from "../../gen/web.effect.vibe";
 import { formatAssetAmount, formatLamportsInteger, shortAddress } from "../crypto.ts";
@@ -6,6 +6,7 @@ import type { DigestVerificationState } from "../workspace-controller.ts";
 
 export interface ApprovalCheckpointCardProps {
   readonly specState: WorkspaceState;
+  readonly policyFrozen: boolean;
   readonly requestedReviewId: PlanId | null;
   readonly review: SwapPlanReviewDto | null;
   readonly digestVerification: DigestVerificationState;
@@ -20,6 +21,7 @@ export interface ApprovalCheckpointCardProps {
 
 export function ApprovalCheckpointCard({
   specState,
+  policyFrozen,
   requestedReviewId,
   review,
   digestVerification,
@@ -60,6 +62,7 @@ export function ApprovalCheckpointCard({
   }
 
   const digestMatches = digestVerification.status === "verified" && specState.reviewDigestMatches;
+  const isVaultFrozen = specState.walletFrozen || policyFrozen;
 
   return (
     <section
@@ -67,22 +70,15 @@ export function ApprovalCheckpointCard({
       className="mb-8 rounded-xl border border-primary/50 bg-card p-5"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <h2 className="text-base font-semibold text-foreground">Approve Steward Swap</h2>
-          <Badge variant="default" className="font-mono text-xs">
-            Steward-Only
-          </Badge>
-        </div>
+        <h2 className="text-base font-semibold text-foreground">Approve Steward Swap</h2>
         <div className="flex flex-wrap items-center gap-1.5">
           {digestMatches ? (
-            <Badge variant="outline" className="border-ok/40 text-ok">
-              SHA-256 Verified
-            </Badge>
+            <Badge variant="ok">SHA-256 Verified</Badge>
           ) : (
             <Badge variant="destructive">Digest Mismatch</Badge>
           )}
           {specState.reviewExpired && <Badge variant="destructive">Expired</Badge>}
-          {specState.walletFrozen && <Badge variant="destructive">Vault Frozen</Badge>}
+          {isVaultFrozen && <Badge variant="destructive">Vault Frozen</Badge>}
         </div>
       </div>
 
@@ -134,7 +130,7 @@ export function ApprovalCheckpointCard({
         </Alert>
       )}
 
-      {specState.walletFrozen && (
+      {isVaultFrozen && (
         <Alert variant="destructive" className="mt-4">
           <AlertTitle>Steward vault frozen</AlertTitle>
           <AlertDescription>Unfreeze the vault in Steward Guardrails to re-enable approvals.</AlertDescription>
@@ -151,25 +147,19 @@ export function ApprovalCheckpointCard({
       )}
 
       <div className="mt-4 flex flex-wrap items-center gap-2.5">
-        <Button type="button" disabled={!canApprove || busy} onClick={onApprove}>
-          {specState.approvalInFlight ? (
-            <span className="inline-flex items-center gap-2">
-              <Spinner />
-              Signing with Steward...
-            </span>
-          ) : specState.retryReady ? (
-            "Retry exact local approval"
-          ) : (
-            "Approve & Sign with Steward"
-          )}
-        </Button>
         <Button
           type="button"
-          variant="outline"
-          className="text-foreground"
-          disabled={!canCancel || busy}
-          onClick={onCancel}
+          loading={specState.approvalInFlight}
+          disabled={!canApprove || isVaultFrozen || busy}
+          onClick={onApprove}
         >
+          {specState.approvalInFlight
+            ? "Signing with Steward..."
+            : specState.retryReady
+              ? "Retry exact local approval"
+              : "Approve & Sign with Steward"}
+        </Button>
+        <Button type="button" variant="outline" disabled={!canCancel || busy} onClick={onCancel}>
           Reject
         </Button>
       </div>

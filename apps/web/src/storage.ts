@@ -11,6 +11,26 @@ export interface StoredPendingLogin {
 }
 
 const LOGIN_LINK_TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
+const SIX_DIGIT_CODE_RE = /^\d{6}$/;
+const ALLOWED_AGENT_SCHEMES = new Set([
+  "https:",
+  "antigravity:",
+  "codex:",
+  "claude:",
+  "cursor:",
+  "openclaw:",
+  "hermes:",
+]);
+
+export function assertSafeAgentHref(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = new URL(raw);
+    return ALLOWED_AGENT_SCHEMES.has(parsed.protocol) ? parsed.toString() : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 function getSessionStorage(): Storage | null {
   try {
@@ -54,21 +74,36 @@ export function readPendingLogin(): StoredPendingLogin | null {
   const raw = readSessionValue(ACCOUNT_PENDING_KEY);
   if (!raw) return null;
   try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      clearPendingLogin();
+      return null;
+    }
+    const record = parsed as Record<string, unknown>;
+    const secret = record.secret;
+    const code = record.code;
+    const expiresAt = record.expiresAt;
+    const codeNum = typeof code === "string" && SIX_DIGIT_CODE_RE.test(code) ? Number(code) : NaN;
     if (
-      typeof parsed.secret === "string" &&
-      parsed.secret.length > 0 &&
-      typeof parsed.code === "string" &&
-      /^\d{6}$/.test(parsed.code)
+      typeof secret === "string" &&
+      secret.length > 0 &&
+      typeof code === "string" &&
+      codeNum >= 100000 &&
+      codeNum <= 999999 &&
+      typeof expiresAt === "number" &&
+      Number.isFinite(expiresAt) &&
+      expiresAt > Date.now()
     ) {
       return {
-        secret: parsed.secret,
-        code: parsed.code,
-        expiresAt: typeof parsed.expiresAt === "number" ? parsed.expiresAt : Date.now() + 300_000,
+        secret,
+        code,
+        expiresAt,
       };
     }
+    clearPendingLogin();
     return null;
   } catch {
+    clearPendingLogin();
     return null;
   }
 }

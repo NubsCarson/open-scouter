@@ -33,6 +33,7 @@ import {
   unpackSignedTransactionBase64,
 } from "@open-scouter/solana"
 import * as LedgerSpec from "../gen/ledger.effect.vibe"
+import { authenticateLedgerSender } from "./ledger.auth.vibe"
 import {
   bytesEqual,
   chatScopeKey,
@@ -80,18 +81,19 @@ function parseStoredReview(raw: string): SwapPlanReviewDto!LedgerError {
   })
 }
 
-effect function reconcileActionEffect(
+effect function reconcileLoadedActionEffect(
   ctx: LedgerRuntimeContext,
-  wallet: WalletAddress,
-  actionId: ActionId,
+  action: StoredActionWithPlanRow,
 ): SwapActionDto!LedgerError {
   const { chain, db, journal, nowSeconds } = ctx
-  const action = try Effect.try({
-    try: () => db.getActionWithPlan(wallet, actionId),
-    catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
-  })
-  if (action === null) {
-    throw new LedgerError({ code: "not_found", message: "Action not found" })
+  if (
+    action.state === "expired_unlanded" ||
+    ((action.state === "finalized" || action.state === "failed") && action.receipt !== null)
+  ) {
+    return try Effect.try({
+      try: () => formatActionDto(action),
+      catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
+    })
   }
   const review = try parseStoredReview(action.review)
   let nextState: ActionStateName = action.state
@@ -134,7 +136,7 @@ effect function reconcileActionEffect(
   if (nextState !== action.state || nextReceipt !== action.receipt) {
     updatedAt = try sync(() => nowSeconds())
     try Effect.try({
-      try: () => db.updateActionState(actionId, nextState, nextReceipt, updatedAt),
+      try: () => db.updateActionState(action.id, nextState, nextReceipt, updatedAt),
       catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
     })
   }
@@ -149,6 +151,21 @@ effect function reconcileActionEffect(
     try: () => formatActionDto(finalRow),
     catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
   })
+}
+
+effect function reconcileActionEffect(
+  ctx: LedgerRuntimeContext,
+  wallet: WalletAddress,
+  actionId: ActionId,
+): SwapActionDto!LedgerError {
+  const action = try Effect.try({
+    try: () => ctx.db.getActionWithPlan(wallet, actionId),
+    catch: (error) => new LedgerError({ code: "unavailable", message: errorMessage(error) }),
+  })
+  if (action === null) {
+    throw new LedgerError({ code: "not_found", message: "Action not found" })
+  }
+  return try reconcileLoadedActionEffect(ctx, action)
 }
 
 effect function createPlanEffect(
@@ -565,8 +582,8 @@ export function makeLedgerHandle(
       return reconcileActionEffect(ctx, wallet, actionId)
     },
     effect listHistory(wallet, cursor, limit = 50) {
-      const ids = try Effect.try({
-        try: () => ctx.db.listActionIds(wallet, cursor, limit),
+      const rows = try Effect.try({
+        try: () => ctx.db.listActionsWithPlan(wallet, cursor, limit),
         catch: (error) => {
           const msg = errorMessage(error)
           return new LedgerError({
@@ -576,8 +593,8 @@ export function makeLedgerHandle(
         },
       })
       const results: SwapActionDto[] = []
-      for (const id of ids) {
-        results.push(try reconcileActionEffect(ctx, wallet, id))
+      for (const row of rows) {
+        results.push(try reconcileLoadedActionEffect(ctx, row))
       }
       return results
     },
@@ -625,7 +642,7 @@ export effect function makeSqliteLedgerMachineSession(
   const machine = try orDie(LedgerSpec.machineOver(load, keep))
   return {
     effect dispatch(event: LedgerSpec.Event, by: Parameters<typeof LedgerSpec.step>[2]) {
-      return match (try exit(machine.send(event, by))) {
+      return match (try exit(machine.send(event, authenticateLedgerSender(by)))) {
         when Exit.Success: "accepted";
         when Exit.Failure: "refused";
       }
@@ -634,7 +651,7 @@ export effect function makeSqliteLedgerMachineSession(
       return match (try exit(LedgerSpec.decodeSender(by))) {
         when Exit.Failure: "refused";
         when Exit.Success(let actor):
-          match (try exit(machine.receive(raw, actor))) {
+          match (try exit(machine.receive(raw, authenticateLedgerSender(actor)))) {
             when Exit.Success: "accepted";
             when Exit.Failure: "refused";
           };
